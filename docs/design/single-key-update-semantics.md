@@ -8,7 +8,7 @@ s3lib is a general-purpose platform library, not an application-specific storage
 
 The original motivation for s3lib was a bucket whose listing was larger than host memory. An implementation that accumulates the entire listing before returning it is not acceptable. Streaming and bounded auxiliary memory are foundational properties, not optional optimizations.
 
-Many s3lib callers also have tight latency budgets. A native conditional request and a client-side sequence of requests can express the same logical effect, but have materially different latency, bandwidth, permissions and conflict behavior. The library must expose that distinction, allowing callers to decide whether the extra capability justifies the cost.
+Many s3lib callers also have tight latency budgets. A native conditional request and a client-side sequence of requests can express the same logical effect, but have materially different latency, bandwidth, permissions and conflict behavior. The library must expose that distinction, allowing callers to decide whether the extra capability justifies the cost. Connection reuse is a foundational performance property: TCP/TLS negotiation with S3 is particularly expensive for West Coast clients talking to distant endpoints. A sequence of requests should normally use the same established connection, rather than paying for a new connection on each request.
 
 HTTP/1.1 is the inspiration: PUT and DELETE describe effects, while conditional request headers describe when those effects are permitted. See [RFC 2616 §§9.6–9.7, 14.24, 14.26](https://www.rfc-editor.org/rfc/rfc2616.html), [RFC 7232](https://www.rfc-editor.org/rfc/rfc7232.html) and [RFC 9110 §§8.8, 9.3.4–9.3.5, 13](https://www.rfc-editor.org/rfc/rfc9110.html). We borrow this separation, not the assumption that every HTTP precondition is implemented by S3 or that HTTP defines all possible state transformations.
 
@@ -19,9 +19,11 @@ All of the following are mandatory (AND, not a priority ordering).
 1. **Semantic completeness.** Cover the defined space of useful single-key state changes. Derive the interface from the semantics rather than accumulating application-specific convenience methods. Acceptance: a developer should not need a new library feature merely to express another combination of the defined effects and conditions.
 2. **Fixed auxiliary memory.** Library overhead is O(1) in object size and number of keys for streaming operations, with bounded buffers and a bounded number of in-flight requests. Caller-provided values and transformation state are not counted as library overhead, but the library must not silently materialize them. A non-streamable caller transformation cannot be promised constant total memory.
 3. **Composability.** Effects, conditions and observations should combine without duplicating application logic. The primitives must remain useful independently of composite helpers. Do not introduce a separate public method for every table row unless justified.
-4. **Network efficiency and transparency.** Use native conditional requests when available. Do not introduce a preliminary HEAD or GET to implement a native condition. A primitive is one logical S3 operation and, for a single-request payload, one application-level HTTP request on the normal path. Every public operation must document a resource cost contract: peak auxiliary memory, total and sequential S3 requests (round trips), and bytes transferred in each direction. State the successful, rejected, no-op and retry paths separately, including assumptions about streams, multipart requests and permissions. Do not hide a multi-request algorithm behind an apparently single-request primitive.
+4. **Network efficiency and transparency.** Use native conditional requests when available. Do not introduce a preliminary HEAD or GET to implement a native condition. A primitive is one logical S3 operation and, for a single-request payload, one application-level HTTP request on the normal path. Every public operation must document a resource cost contract: peak auxiliary memory, local compute complexity, total and sequential S3 requests (round trips), bytes transferred in each direction, and connection lifetime/reuse. State the successful, rejected, no-op and retry paths separately, including assumptions about streams, multipart requests and permissions. Do not hide a multi-request algorithm behind an apparently single-request primitive.
 5. **Concurrency correctness.** A successful mutation must satisfy its condition at its atomic commit point. A failed condition must not perform the requested mutation. An operation with no mutation may linearize at an authoritative observation. Correctness must not depend on other clients using s3lib or cooperating with a client-side lock. Distinguish contention, rejected conditions, transport failures and unknown commit outcomes; do not silently weaken the caller's condition.
 6. **Generality.** Do not embed application-specific schemas, equality rules, merge policies or assumptions about the data. Define the operation before naming it.
+7. **Connection reuse.** Reuse an existing healthy connection wherever possible, including across requests within a composite and across successive operations. Do not introduce extra TCP/TLS handshakes, nested connection leases, or outstanding responses unnecessarily. A completed response must leave its connection ready for reuse; an abandoned or failed stream must release its resources promptly, closing an unsafe connection rather than silently draining an arbitrarily large body. Preserve existing stream and pool ownership conventions.
+8. **Simplicity and inspectability.** Keep the implementation small and explicit enough that its memory, compute, request, transit, connection-lifetime and concurrency properties can be established by reading the code. Prefer straightforward composition of existing primitives and existing diagnostics. Formal verification, exhaustive concurrency harnesses and new instrumentation are not prerequisites for this phase.
 
 ## 3. Scope and state model
 
@@ -58,7 +60,7 @@ The initial discussion identified four conditions: any state, absent, present, a
 | Absent or ETag matches (A union M) | yes | yes | no |
 | Never (empty set) | no | no | no |
 
-The last condition is a trivial local rejection, not a useful remote operation. The other seven are all the nonempty predicates expressible over this partition. This is a bounded universe for the stated model, not a claim to cover arbitrary byte predicates, multiple validators, timestamps, metadata or every HTTP extension. The additional three nontrivial conditions are proposed for review, rather than previously agreed API surface.
+The last condition is a trivial local rejection, not a useful remote operation. The other seven are all the nonempty predicates expressible over this partition. This is a bounded universe for the stated model, not a claim to cover arbitrary byte predicates, multiple validators, timestamps, metadata or every HTTP extension. The seven nontrivial conditions are the agreed semantic domain for this design (reviewed 2026-12-06). The public API surface that covers them remains to be selected.
 
 ## 4. Coverage matrix
 
@@ -117,7 +119,7 @@ A general approach is optimistic concurrency control:
 3. If writing from absence, use a create-only PUT. If writing or deleting a present key, use a conditional mutation with the observed ETag. For a permitted no-op, the authoritative observation can be the linearization point.
 4. If the observation is invalidated by contention, report a conflict or repeat from a fresh observation according to an explicit retry policy. Never silently substitute a new caller-supplied expected ETag. Re-evaluate the original predicate and recompute derived output on each retry.
 
-This construction is a candidate proof of coverage, not yet a validated implementation. The compare-and-commit step must use an atomic service-side condition; a HEAD followed by an unconditional PUT or DELETE is not sufficient.
+This construction is a candidate demonstration of coverage by inspection, not yet a validated implementation. The compare-and-commit step must use an atomic service-side condition; a HEAD followed by an unconditional PUT or DELETE is not sufficient.
 
 For an absent-only delete, the proposed semantics are an assertion of absence with no state change, not a demand to create a version-history delete marker. This is race-safe as a logical-key no-op but is not a promise that the key remains absent after the call returns. Likewise a no-op set when the desired state is already observed can linearize at the observation, provided the equality rule is sound. Whether to expose a separate ensure-value operation (avoid unnecessary transfer/writes) is open; do not silently equate ETag with arbitrary byte equality.
 
@@ -126,8 +128,10 @@ For an absent-only delete, the proposed semantics are an assertion of absence wi
 Semantic equivalence does not imply resource equivalence. For each public operation (primitive or composite), publish the following as part of its API contract, not just as a benchmark:
 
 - **Memory:** peak library-owned auxiliary memory in bytes or in terms of configured buffer sizes, with asymptotic dependence on object size, key count, concurrency and retries. Separately disclose caller-owned inputs, materialized return values, caller transformation state and any disk spooling. No hidden whole-object buffering.
+- **Compute:** local CPU work as a function of input/output size, including encoding, checksumming, signing, copying and streaming. Separate caller transformation cost from library overhead; document extra full-body passes if required.
 - **Round trips:** total S3 requests and sequential request/response dependencies on each path. Parallel requests, if ever used, reduce dependency depth but not total request count. Count application-level HTTP requests, not TCP packets or handshakes.
 - **Transit:** application object-body bytes uploaded to S3 and downloaded from S3, separately. Count attempted transfers, including discarded or retransmitted bodies, not merely committed data. Headers, signing, error bodies and other protocol overhead are additional. Where relevant, disclose local disk I/O separately. Transit is not a dollar-price estimate.
+- **Connection lifetime:** whether a response holds a connection, when it becomes reusable, and whether the operation needs another connection or handshake. Separate S3 request counts from TCP/TLS establishment. On a healthy, warm connection, the target is zero new connections for the normal path; on a cold connection, one establishment for the whole sequence, absent redirects, failures or server-requested closure.
 
 ### Notation and assumptions
 
@@ -135,37 +139,52 @@ Semantic equivalence does not imply resource equivalence. For each public operat
 - B = configured bound on live streaming buffers and fixed per-request bookkeeping. O(B) = O(1) in N, W, key count and retry count, assuming fixed concurrency and bounded header sizes.
 - All rows below are proposed normal-path contracts for one attempt, one key, one in-flight logical operation, and an upload that fits a single PUT. They are design targets, not measured guarantees of the existing implementation. Memory bounds assume streamable input/output and, for derivation, a bounded-state transformation. A replayable stream or bounded-RAM disk spool may be needed; if a spool is used, disclose its peak disk cost (potentially O(N + W)) and I/O.
 - HEAD, GET, PUT and DELETE denote S3 requests. A plus sign means sequential requests. For the algorithms in this table, total request count equals sequential request count. CPUT and CDELETE mean an atomic conditional request, with the applicable caller-supplied or observed validator or absence condition.
-- Upload/download columns count object payload only. Zero does not mean zero network traffic. The cost of producing a supplied value or running the caller's transform is not included in library-owned memory.
+- Upload/download columns count object payload only. Zero does not mean zero network traffic. The cost of producing a supplied value or running the caller's transform is not included in library-owned memory. Local compute is library-side work only, with fixed-size keys, headers and validators; add the caller's transformation cost separately. O(1 + W) or O(1 + N + W) includes bounded fixed overhead and linear streaming/checksum work, not a claim about exact CPU time or S3-side compute.
 
 ### Successful-path cost matrix
 
 The rows correspond one-to-one to the coverage matrix. A / M / D denote the allowed current-state classes from section 3. Where costs differ by current state, both paths are shown. This is a candidate efficient construction, not a commitment to API names or retry behavior.
 
-| Effect | Condition | S3 request sequence | Round trips | Upload bytes | Download bytes | Auxiliary memory |
-| --- | --- | --- | ---: | ---: | ---: | --- |
-| Set | Any | PUT | 1 | W | 0 | O(B) |
-| Set | Absent | CPUT | 1 | W | 0 | O(B) |
-| Set | Present | HEAD + CPUT | 2 | W | 0 | O(B) |
-| Set | ETag matches | CPUT | 1 | W | 0 | O(B) |
-| Delete | Any | DELETE | 1 | 0 | 0 | O(B) |
-| Delete | Absent | HEAD (no-op) | 1 | 0 | 0 | O(B) |
-| Delete | Present | CDELETE | 1 | 0 | 0 | O(B) |
-| Delete | ETag matches | CDELETE | 1 | 0 | 0 | O(B) |
-| Derive | Any | GET + CPUT | 2 | W | N | O(B)* |
-| Derive | Absent | CPUT (derive locally from absence) | 1 | W | 0 | O(B)* |
-| Derive | Present | GET + CPUT | 2 | W | N | O(B)* |
-| Derive | ETag matches | conditional GET + CPUT | 2 | W | N | O(B)* |
-| Set | Present and ETag differs | HEAD + CPUT | 2 | W | 0 | O(B) |
-| Set | Absent or ETag differs | HEAD + CPUT | 2 | W | 0 | O(B) |
-| Set | Absent or ETag matches | HEAD + CPUT | 2 | W | 0 | O(B) |
-| Delete | Present and ETag differs | HEAD + CDELETE | 2 | 0 | 0 | O(B) |
-| Delete | Absent or ETag differs | HEAD (A); HEAD + CDELETE (D) | 1 or 2 | 0 | 0 | O(B) |
-| Delete | Absent or ETag matches | HEAD (A); HEAD + CDELETE (M) | 1 or 2 | 0 | 0 | O(B) |
-| Derive | Present and ETag differs | GET + CPUT | 2 | W | N | O(B)* |
-| Derive | Absent or ETag differs | GET + CPUT | 2 | W | N | O(B)* |
-| Derive | Absent or ETag matches | GET + CPUT | 2 | W | N | O(B)* |
+| Effect | Condition | S3 request sequence | Round trips | Upload bytes | Download bytes | Auxiliary memory | Local compute |
+| --- | --- | --- | ---: | ---: | ---: | --- | --- |
+| Set | Any | PUT | 1 | W | 0 | O(B) | O(1 + W) |
+| Set | Absent | CPUT | 1 | W | 0 | O(B) | O(1 + W) |
+| Set | Present | HEAD + CPUT | 2 | W | 0 | O(B) | O(1 + W) |
+| Set | ETag matches | CPUT | 1 | W | 0 | O(B) | O(1 + W) |
+| Delete | Any | DELETE | 1 | 0 | 0 | O(B) | O(1) |
+| Delete | Absent | HEAD (no-op) | 1 | 0 | 0 | O(B) | O(1) |
+| Delete | Present | CDELETE | 1 | 0 | 0 | O(B) | O(1) |
+| Delete | ETag matches | CDELETE | 1 | 0 | 0 | O(B) | O(1) |
+| Derive | Any | GET + CPUT | 2 | W | N | O(B)* | O(1 + N + W) |
+| Derive | Absent | CPUT (derive locally from absence) | 1 | W | 0 | O(B)* | O(1 + W) |
+| Derive | Present | GET + CPUT | 2 | W | N | O(B)* | O(1 + N + W) |
+| Derive | ETag matches | conditional GET + CPUT | 2 | W | N | O(B)* | O(1 + N + W) |
+| Set | Present and ETag differs | HEAD + CPUT | 2 | W | 0 | O(B) | O(1 + W) |
+| Set | Absent or ETag differs | HEAD + CPUT | 2 | W | 0 | O(B) | O(1 + W) |
+| Set | Absent or ETag matches | HEAD + CPUT | 2 | W | 0 | O(B) | O(1 + W) |
+| Delete | Present and ETag differs | HEAD + CDELETE | 2 | 0 | 0 | O(B) | O(1) |
+| Delete | Absent or ETag differs | HEAD (A); HEAD + CDELETE (D) | 1 or 2 | 0 | 0 | O(B) | O(1) |
+| Delete | Absent or ETag matches | HEAD (A); HEAD + CDELETE (M) | 1 or 2 | 0 | 0 | O(B) | O(1) |
+| Derive | Present and ETag differs | GET + CPUT | 2 | W | N | O(B)* | O(1 + N + W) |
+| Derive | Absent or ETag differs | GET + CPUT | 2 | W | N | O(B)* | O(1 + N + W) |
+| Derive | Absent or ETag matches | GET + CPUT | 2 | W | N | O(B)* | O(1 + N + W) |
 
 \* Conditional on a bounded-state streaming transform and bounded-memory handling of its output; not a guarantee about arbitrary caller code. If the transform needs to read the whole object before producing output, it must own that memory or use external storage. If a length/checksum must be known before PUT, use a replayable input or explicitly documented bounded-RAM spool rather than silently accumulating the output. A GET that establishes absence transfers no object body. A derive-from-absence optimization can compute before contacting S3, so it may run the transform even if the create-only PUT is rejected.
+
+### Connection reuse and stream ownership
+
+The connection cost is common to the successful-path rows above. All are designed to work on one existing connection (or one existing pool lease) with no new TCP/TLS establishment on the warm, healthy path. The table describes sequential requests, not simultaneous streams.
+
+| Request pattern | Connection lifetime | Normal new connections (warm / cold) |
+| --- | --- | --- |
+| PUT, DELETE, HEAD | Response completed before return; connection reusable | 0 / 1 |
+| HEAD + conditional mutation | Complete HEAD, then mutate on the same connection | 0 / 1 |
+| GET + conditional PUT | Finish or safely dispose of GET before starting PUT; reuse the same connection if GET completed normally | 0 / 1 for a fully consumed GET |
+| Rejected or abandoned streaming GET | Release promptly; if the response is incomplete, discard/close the unsafe connection rather than draining an unbounded body | May require reconnect on the next request |
+
+A single HTTP/1.1 connection cannot safely start the next request while an earlier response is outstanding. For a derived write, a bounded-memory temporary file is one possible way to consume the GET and prepare replayable output before issuing PUT on the same connection. This avoids a second connection at the cost of local disk I/O; it is an implementation option, not an approved requirement to spool every operation. Do not hold one lease while acquiring another merely to pipe a GET into a PUT. If an operation deliberately uses a second connection, disclose that cost and justify it separately.
+
+Follow the existing [Connection and S3ByteStream](../../s3lib/__init__.py) and [ConnectionPool / ConnectionLease](../../s3lib/pool.py) lifecycle contracts. A stream holds the connection until its response is exhausted or safely abandoned. A completed stream should allow reuse; an early exit must not leave a dirty connection available for reuse. The pool already uses readiness checks and discards unready returned connections. Keep connection ownership explicit, and do not change the lifecycle machinery just to implement a composite. Server-requested closure, redirects and transport errors are legitimate exceptions to reuse. A connection being ready for a new request does not necessarily mean its original TCP socket remains open.
 
 ### Rejection, no-op and retry costs
 
@@ -188,25 +207,39 @@ For r additional attempts after an initial attempt, total requests are the sum o
 
 The existing code is not yet proven to meet every target. In particular, the current PUT path in [s3lib/__init__.py](../../s3lib/__init__.py) reads an entire special/non-seekable file into memory in some content-length fallback paths, explicitly marked TODO. This is O(W), not O(1). String encoding and checksum preparation can also allocate object-sized copies; audit those paths separately from streaming byte/file input. Do not advertise a blanket fixed-memory guarantee until these cases are addressed or explicitly excluded from a documented streaming contract.
 
-For each implemented operation, add the resource contract to its public documentation and verify it with instrumented request counts, upload/download byte counters and peak memory measurements at increasing payload sizes. Include error paths, stream replay and contention. Record actual buffer bounds and distinguish existing measured behavior from proposed guarantees. Multipart operations, redirects, authentication, reconnects and transport retries require separate request and transit accounting; they are not included in the single-PUT table.
+For each implemented operation, add the resource contract to its public documentation. Establish buffer bounds, compute passes, request sequences and stream ownership by inspection. Use the existing connection log and statistics to spot-check actual requests, bytes and connection reuse, rather than building a new measurement framework. Multipart operations, redirects, authentication, reconnects and transport retries require separate request and transit accounting; they are not included in the single-PUT table.
 
 ## 8. Acceptance and verification
 
-- Table-driven tests cover every allowed and rejected state/effect combination, including absence, empty objects, equal ETags and unequal ETags.
-- Native conditional requests have no preliminary HEAD/GET. Test wildcard vs quoted literal header serialization, signing, success and failed-condition outcomes.
-- Deterministic interleavings: two creators, two competing derived writes, a delete between observation and commit, a replacement before a conditional delete, and a recreate after deletion. Verify no stale unguarded mutation is performed.
-- Distinguish a rejected caller predicate from a retryable observation conflict, a missing key, access denial, and a lost response with unknown commit status. S3 can report 404, 409 or 412 depending on the operation and race; confirm the mapping with integration tests.
-- Test same-ETag/ABA and metadata-only changes to document the limit of the validator model rather than promise revision-level isolation.
-- Require a published memory, round-trip and directional transit contract for each public operation. Instrument request counts and actual transferred bytes on uncontended, rejected, no-op and conflict paths. Measure bounded memory with increasing object sizes and retry counts; do not retain prior attempts' buffers. Define replayability for input streams and transformation output. Resolve or explicitly scope the existing whole-stream buffering paths before claiming constant memory.
-- Document cancellation, retry budgets and ambiguous commits. Do not automatically replay a non-idempotent transform after an unknown commit result or promise exactly-once effects for arbitrary callbacks.
-- Preserve existing API behavior where possible; names, return types and error conventions require review.
+The immediate goal is simple, inspectable code. Use ordinary code review and a small number of representative checks with existing tools. Formal verification and exhaustive test infrastructure are deferred, not requirements for merging the design or implementing the first milestone.
+
+### Review by inspection
+
+- Every public operation has a defined effect, condition, result and resource cost contract (memory, compute, requests, directional transit and connection lifetime).
+- Native operations directly use the native request; composites are short, explicit sequences of existing primitives. Verify that every mutation based on an observation is guarded by the appropriate atomic service-side condition.
+- Follow each control path, including rejection and exceptions: no hidden whole-object buffers, unbounded accumulation, unsafe retries or leaked response/lease. Complete or safely close each response before reusing its connection.
+- Preserve existing behavior and use existing tests for ordinary regression coverage. Add focused tests for new conditional delete headers and success/rejection behavior, plus a representative conflicting update when implementing composites. Do not require an exhaustive test suite for every Cartesian-product row or a new concurrency test harness.
+
+### Spot-check with existing connection diagnostics
+
+Use the existing connection log described by the maintainer: correlate requests and transferred bytes by request ID and group requests by connection ID. Use existing connection statistics (connects, requests, redirects) as a cross-check. The source also exposes socket identity and debug connection-close messages; use those to distinguish physical connection reuse from reuse of a logical connection object if needed. Do not add new logging infrastructure merely to verify this feature.
+
+| Representative sequence | What to look for |
+| --- | --- |
+| Several native mutations on one warm connection | One request per mutation, expected payload bytes, distinct request IDs but the same physical connection ID |
+| HEAD + conditional PUT | Two sequential requests, no old object body downloaded, one upload, same healthy connection |
+| GET + conditional PUT | Two sequential requests, one old body download and one new body upload, same healthy connection after GET is consumed |
+| Rejected conditional request | Expected failure and request count; no unnecessary follow-up or reconnect when response was consumed and connection remains healthy |
+| Early exit from a GET, followed by another request | No leaked response or lease, no forced full-body drain, no reuse of an unsafe socket; reconnect if necessary |
+
+Use the existing logs to explain deviations (redirect, retry, server close, etc.), not to impose a universal handshake count under failure. These are illustrative checks, not a requirement to implement all composites before native parity. No new diagnostics have been implemented or run as part of this design-only change. The exact request-ID/connection-ID log format should be confirmed when running the checks; current master source inspection confirms socket identity, debug logs and connection counters, not the full structured log schema.
 
 ## 9. Open design questions and deferred work
 
-- Confirm the proposed expanded predicate universe, including the distinction between present-and-different and absent-or-different, before selecting a minimal basis.
+- Select a minimal API basis covering the agreed predicate universe, including the distinction between present-and-different and absent-or-different.
 - Define the result model (applied, no-op, condition false, conflict, unknown outcome), retry ownership and whether the caller can supply a replayable streaming transformation. A callback may run more than once; external side effects cannot be made atomic with S3 by this algorithm.
 - Decide how to express desired-state reconciliation (skip writes when the value is already correct) without assuming a particular hash or serialization. Define equality, whether metadata participates, and how to compare streams without unbounded memory.
-- Verify AWS behavior on real S3, including absent keys, versioned buckets, permissions and conflict responses. Do not generalize to S3-compatible providers without checking their guarantees.
+- Spot-check AWS behavior relevant to each implementation milestone (including absence, permissions and conflict responses). Version-history semantics remain out of scope. Do not generalize to S3-compatible providers without checking their guarantees.
 - Keep prefix/multi-key rectification separate. It must preserve bounded memory; a candidate is a streaming merge of sorted desired keys and a sorted listing. A sequence of single-key commits is not an atomic multi-key transaction.
 
 No implementation or public API naming is approved by this draft.
