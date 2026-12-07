@@ -16,19 +16,15 @@ References:
 - Signing Key: https://docs.aws.amazon.com/general/latest/gr/sigv4-calculate-signature.html
 """
 
+import time
 from hashlib import sha256
 from hmac import new as hmac_new
 from urllib.parse import quote
-import time
-from typing import Tuple
 
 
 def create_canonical_request(
-        method: str,
-        uri: str,
-        query_string: str,
-        headers: dict[str, str],
-        payload_hash: str) -> Tuple[str, str]:
+    method: str, uri: str, query_string: str, headers: dict[str, str], payload_hash: str
+) -> tuple[str, str]:
     """
     Create a canonical request string for AWS Signature Version 4.
 
@@ -68,23 +64,25 @@ def create_canonical_request(
         # Trim header value (strip leading/trailing whitespace, collapse multiple spaces)
         # Convert to string first in case it's an integer (like content-length)
         header_value_str = str(headers[header_name])
-        header_value = ' '.join(header_value_str.split())
+        header_value = " ".join(header_value_str.split())
         canonical_headers_list.append(f"{canonical_header_name}:{header_value}")
 
-    canonical_headers = '\n'.join(canonical_headers_list) + '\n'
+    canonical_headers = "\n".join(canonical_headers_list) + "\n"
 
     # 4. Signed headers - semicolon-separated list of lowercase header names
-    signed_headers = ';'.join([h.lower() for h in sorted_header_names])
+    signed_headers = ";".join([h.lower() for h in sorted_header_names])
 
     # 5. Build the canonical request
-    canonical_request = '\n'.join([
-        method,
-        canonical_uri,
-        canonical_query_string,
-        canonical_headers,
-        signed_headers,
-        payload_hash
-    ])
+    canonical_request = "\n".join(  # noqa: FLY002
+        [
+            method,
+            canonical_uri,
+            canonical_query_string,
+            canonical_headers,
+            signed_headers,
+            payload_hash,
+        ]
+    )
 
     return canonical_request, signed_headers
 
@@ -103,26 +101,23 @@ def _create_canonical_uri(uri: str) -> str:
         str: The canonical URI
     """
     if not uri:
-        return '/'
+        return "/"
 
     # Split by '/', encode each segment, then rejoin
-    segments = uri.split('/')
-    encoded_segments = [quote(segment, safe='') for segment in segments]
-    canonical_uri = '/'.join(encoded_segments)
+    segments = uri.split("/")
+    encoded_segments = [quote(segment, safe="") for segment in segments]
+    canonical_uri = "/".join(encoded_segments)
 
     # Ensure it starts with /
-    if not canonical_uri.startswith('/'):
-        canonical_uri = '/' + canonical_uri
+    if not canonical_uri.startswith("/"):
+        canonical_uri = f"/{canonical_uri}"
 
     return canonical_uri
 
 
 def create_string_to_sign(
-        canonical_request: str,
-        timestamp: str,
-        date: str,
-        region: str,
-        service: str) -> str:
+    canonical_request: str, timestamp: str, date: str, region: str, service: str
+) -> str:
     """
     Create the string to sign for AWS Signature Version 4.
 
@@ -143,23 +138,19 @@ def create_string_to_sign(
         str: The string to sign
     """
     # Hash the canonical request
-    canonical_request_hash = sha256(canonical_request.encode('utf-8')).hexdigest()
+    canonical_request_hash = sha256(canonical_request.encode("utf-8")).hexdigest()
 
     # Build the credential scope
     credential_scope = f"{date}/{region}/{service}/aws4_request"
 
     # Build the string to sign
-    string_to_sign = '\n'.join([
-        'AWS4-HMAC-SHA256',
-        timestamp,
-        credential_scope,
-        canonical_request_hash
-    ])
-
+    string_to_sign = f"""AWS4-HMAC-SHA256\n{timestamp}\n{credential_scope}\n{canonical_request_hash}"""
     return string_to_sign
 
 
-def derive_signing_key(secret_key: bytes, date: str, region: str, service: str) -> bytes:
+def derive_signing_key(
+    secret_key: bytes, date: str, region: str, service: str
+) -> bytes:
     """
     Derive the signing key for AWS Signature Version 4.
 
@@ -178,15 +169,16 @@ def derive_signing_key(secret_key: bytes, date: str, region: str, service: str) 
     Returns:
         bytes: The derived signing key (32 bytes)
     """
+
     def _sign(key, msg):
         """Helper to create HMAC-SHA256."""
-        return hmac_new(key, msg.encode('utf-8'), sha256).digest()
+        return hmac_new(key, msg.encode("utf-8"), sha256).digest()
 
     # Chain of HMAC operations to derive the signing key
-    k_date = _sign(b'AWS4' + secret_key, date)
+    k_date = _sign(b"AWS4" + secret_key, date)
     k_region = _sign(k_date, region)
     k_service = _sign(k_region, service)
-    k_signing = _sign(k_service, 'aws4_request')
+    k_signing = _sign(k_service, "aws4_request")
 
     return k_signing
 
@@ -207,25 +199,24 @@ def calculate_signature(signing_key: bytes, string_to_sign: str) -> str:
         str: The signature as a lowercase hexadecimal string
     """
     signature_bytes = hmac_new(
-        signing_key,
-        string_to_sign.encode('utf-8'),
-        sha256
+        signing_key, string_to_sign.encode("utf-8"), sha256
     ).digest()
 
     return signature_bytes.hex()
 
 
 def sign_request_v4(
-        method: str,
-        uri: str,
-        query_string: str,
-        headers: dict[str, str],
-        payload_hash: str,
-        access_key_id: str,
-        secret_key,
-        region: str,
-        service: str,
-        timestamp: str) -> str:
+    method: str,
+    uri: str,
+    query_string: str,
+    headers: dict[str, str],
+    payload_hash: str,
+    access_key_id: str,
+    secret_key,
+    region: str,
+    service: str,
+    timestamp: str,
+) -> str:
     """
     Complete AWS Signature Version 4 signing process.
 
@@ -289,7 +280,7 @@ def hash_payload(payload: bytes | str) -> str:
         str: Lowercase hexadecimal hash of the payload
     """
     if isinstance(payload, str):
-        payload = payload.encode('utf-8')
+        payload = payload.encode("utf-8")
     return sha256(payload).hexdigest()
 
 
@@ -300,7 +291,7 @@ def get_timestamp() -> str:
     Returns:
         str: Current timestamp
     """
-    return time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+    return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
 
 
 def get_date() -> str:
@@ -311,4 +302,5 @@ def get_date() -> str:
         str: Current date
     """
     import time
-    return time.strftime('%Y%m%d', time.gmtime())
+
+    return time.strftime("%Y%m%d", time.gmtime())

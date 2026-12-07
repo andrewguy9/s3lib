@@ -1,33 +1,42 @@
-from binascii import b2a_base64
-from hashlib import md5
-from hashlib import sha1
-from hmac import new as hmac_new
-from http.client import HTTPConnection, HTTPSConnection, HTTPException, HTTPResponse, NO_CONTENT, OK, RemoteDisconnected
 import ssl
-from logging import basicConfig as logging_basicConfig, DEBUG, getLogger
-from typing import Generator, Iterable, Optional, Tuple, TypedDict, Union
-from .utils import batchify, raise_http_resp_error
-from .sigv4 import sign_request_v4, hash_payload, get_timestamp
+from binascii import b2a_base64
+from collections.abc import Generator, Iterable
+from hashlib import md5, sha1, sha256
+from hmac import new as hmac_new
+from http.client import (
+    NO_CONTENT,
+    OK,
+    HTTPConnection,
+    HTTPException,
+    HTTPResponse,
+    HTTPSConnection,
+    RemoteDisconnected,
+)
+from logging import DEBUG, getLogger
+from logging import basicConfig as logging_basicConfig
 from os import environ, fstat
-from urllib.parse import quote
 from stat import S_ISREG, ST_SIZE
 from sys import stderr
 from time import time
-from xml.etree.ElementTree import fromstring as parse
+from typing import TypedDict
+from urllib.parse import quote
 from xml.etree.ElementTree import Element, SubElement, tostring
+from xml.etree.ElementTree import fromstring as parse
 
-from .pool import ConnectionPool, ConnectionLease  # noqa: F401
+from .pool import ConnectionLease, ConnectionPool  # noqa: F401
+from .sigv4 import get_timestamp, hash_payload, sign_request_v4
+from .utils import batchify, raise_http_resp_error
 
 # Configure module-level logger
 logger = getLogger(__name__)
 
 # Enable debug logging via S3LIB_DEBUG environment variable
-if environ.get('S3LIB_DEBUG'):
+if environ.get("S3LIB_DEBUG"):
     logging_basicConfig(
         level=DEBUG,
-        format='[%(asctime)s] %(levelname)s: %(message)s',
-        datefmt='%Y-%m-%d %H:%M:%S',
-        stream=stderr
+        format="[%(asctime)s] %(levelname)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+        stream=stderr,
     )
     logger.setLevel(DEBUG)
 
@@ -40,6 +49,7 @@ class PutResult(TypedDict):
     version_id: Version ID if bucket versioning is enabled, otherwise None
     checksum:   Server-confirmed checksum value if one was sent, otherwise None
     """
+
     etag: str
     version_id: str | None
     checksum: str | None
@@ -47,7 +57,6 @@ class PutResult(TypedDict):
 
 class ConnectionLifecycleError(Exception):
     """Raised when attempting to reuse a connection with an unconsumed response."""
-    pass
 
 
 class PreconditionFailed(Exception):
@@ -56,7 +65,6 @@ class PreconditionFailed(Exception):
     This is raised by put_object() when if_none_match=True and the object
     already exists, or when if_match is provided and the ETag doesn't match.
     """
-    pass
 
 
 class S3ByteStream:
@@ -140,7 +148,7 @@ class Connection:
         port: int | None = None,
         conn_timeout: float | None = None,
         region: str | None = None,
-        use_ssl: bool = True
+        use_ssl: bool = True,
     ):
         """
         Initialize a new S3 connection.
@@ -161,20 +169,22 @@ class Connection:
         self.port = port or (443 if use_ssl else 80)
         self.host = host or "s3.amazonaws.com"
         self.conn_timeout = conn_timeout if conn_timeout is not None else 4
-        self.conn: Optional[Union[HTTPConnection, HTTPSConnection]] = None
+        self.conn: HTTPConnection | HTTPSConnection | None = None
         self._entered = False
-        self._outstanding_response: Optional[HTTPResponse] = None
+        self._outstanding_response: HTTPResponse | None = None
         self._server_requested_close = False
         # Default region: env var > us-east-1 (matches boto3 behavior)
         self.region = region or environ.get("AWS_DEFAULT_REGION") or "us-east-1"
-        self._current_endpoint: Optional[str] = None
+        self._current_endpoint: str | None = None
         self._bucket_regions: dict[str, str] = {}
         # Track socket identity even after socket closes
-        self._socket_identity: Optional[str] = None  # Will be set to "fd=X local_port=Y" when connected
+        self._socket_identity: str | None = (
+            None  # Will be set to "fd=X local_port=Y" when connected
+        )
         # Statistics counters for monitoring performance
-        self._connects = 0    # Number of TCP connections established
-        self._requests = 0    # Number of HTTP requests made
-        self._redirects = 0   # Number of S3 redirects (301/307) encountered
+        self._connects = 0  # Number of TCP connections established
+        self._requests = 0  # Number of HTTP requests made
+        self._redirects = 0  # Number of S3 redirects (301/307) encountered
 
     def __enter__(self):
         """Activate the connection for use. Must be called before making requests."""
@@ -190,13 +200,16 @@ class Connection:
         leaked handles — e.g. a get_object2 stream that was never closed.
         """
         self._entered = False
-        if value is None and self._outstanding_response is not None:
-            if not self._is_response_consumed(self._outstanding_response):
-                self._disconnect()
-                raise ConnectionLifecycleError(
-                    "Connection exited with unconsumed response. "
-                    "Close the stream with 'with stream:' before exiting the connection."
-                )
+        if (
+            value is None
+            and self._outstanding_response is not None
+            and not self._is_response_consumed(self._outstanding_response)
+        ):
+            self._disconnect()
+            raise ConnectionLifecycleError(
+                "Connection exited with unconsumed response. "
+                "Close the stream with 'with stream:' before exiting the connection."
+            )
         self._disconnect()
 
     def stats(self):
@@ -214,9 +227,9 @@ class Connection:
                 - redirects: Number of S3 redirects (301/307) encountered
         """
         return {
-            'connects': self._connects,
-            'requests': self._requests,
-            'redirects': self._redirects,
+            "connects": self._connects,
+            "requests": self._requests,
+            "redirects": self._redirects,
         }
 
     def is_ready(self) -> bool:
@@ -246,11 +259,12 @@ class Connection:
         yield from buckets
 
     def list_bucket2(
-            self,
-            bucket: str,
-            start: str | None = None,
-            prefix: str | None = None,
-            batch_size: int | None = None):
+        self,
+        bucket: str,
+        start: str | None = None,
+        prefix: str | None = None,
+        batch_size: int | None = None,
+    ):
         """List contents of individual bucket returning dict of all attributes."""
         continuation_token = None
         more = True
@@ -267,23 +281,25 @@ class Connection:
             start = None
 
     def list_bucket(
-            self,
-            bucket: str,
-            start: str | None = None,
-            prefix: str | None = None,
-            batch_size: int | None = None):
+        self,
+        bucket: str,
+        start: str | None = None,
+        prefix: str | None = None,
+        batch_size: int | None = None,
+    ):
         """List contents of individual bucket."""
         for obj in self.list_bucket2(bucket, start, prefix, batch_size):
             yield obj[LIST_BUCKET_KEY]
 
     def get_object(
-            self,
-            bucket: str,
-            key: str,
-            headers: dict[str, str] | None = None,
-            if_match: str | None = None,
-            if_none_match: str | None = None,
-            byte_range: Tuple[int | None, int | None] | None = None):
+        self,
+        bucket: str,
+        key: str,
+        headers: dict[str, str] | None = None,
+        if_match: str | None = None,
+        if_none_match: str | None = None,
+        byte_range: tuple[int | None, int | None] | None = None,
+    ):
         """
         Pull down bucket object by key with optional conditional checks.
 
@@ -295,7 +311,7 @@ class Connection:
                       Example: 'abc123def456'
             if_none_match: ETag string (without quotes) - skip download if current ETag matches
                            Example: 'abc123def456'
-            byte_range: Tuple of (start, end) byte positions (inclusive, 0-based).
+            byte_range: tuple of (start, end) byte positions (inclusive, 0-based).
                         Use None to mean "from beginning" or "to end".
                         Examples:
                           (0, None)    - entire object (same as no range)
@@ -342,7 +358,8 @@ class Connection:
         """
         # TODO Want to replace with some enter, exit struct.
         response, _ = self._s3_get_request(
-            bucket, key,
+            bucket,
+            key,
             if_match=if_match,
             if_none_match=if_none_match,
             byte_range=byte_range,
@@ -351,13 +368,13 @@ class Connection:
         return response
 
     def get_object2(
-            self,
-            bucket: str,
-            key: str,
-            if_match: str | None = None,
-            if_none_match: str | None = None,
-            byte_range: Tuple[int | None, int | None] | None = None,
-    ) -> Tuple['S3ByteStream', dict[str, str]] | Tuple[None, dict[str, str]]:
+        self,
+        bucket: str,
+        key: str,
+        if_match: str | None = None,
+        if_none_match: str | None = None,
+        byte_range: tuple[int | None, int | None] | None = None,
+    ) -> tuple["S3ByteStream", dict[str, str]] | tuple[None, dict[str, str]]:
         """
         Fetch an S3 object, returning a stream and headers.
 
@@ -416,7 +433,8 @@ class Connection:
                 header_bytes = stream.read()
         """
         response, resp_headers = self._s3_get_request(
-            bucket, key,
+            bucket,
+            key,
             if_match=if_match,
             if_none_match=if_none_match,
             byte_range=byte_range,
@@ -436,32 +454,34 @@ class Connection:
     def head_object(self, bucket: str, key: str) -> dict[str, str]:
         # TODO head is not returning status.
         """get request metadata for key in bucket"""
-        status, headers = self._s3_head_request(bucket, key)
+        _status, headers = self._s3_head_request(bucket, key)
         return headers
 
-    def delete_object(self, bucket: str, key: str) -> Tuple[int, dict[str, str]]:
+    def delete_object(self, bucket: str, key: str) -> tuple[int, dict[str, str]]:
         """delete key from bucket"""
         status, headers = self._s3_delete_request(bucket, key)
         return (status, headers)
 
-    def delete_objects(self, bucket: str, keys: Iterable[str], batch_size=1000, quiet=False):
+    def delete_objects(
+        self, bucket: str, keys: Iterable[str], batch_size=1000, quiet=False
+    ):
         """delete keys from bucket"""
         for batch in batchify(batch_size, keys):
             xml = self._s3_delete_bulk_request(bucket, batch, quiet)
             results = _parse_delete_bulk_response(xml)
-            for key, result in results:
-                yield key, result
+            yield from results
 
-    def copy_object(self,
-                    src_bucket: str,
-                    src_key: str,
-                    dst_bucket: str,
-                    dst_key: str,
-                    headers: dict[str, str] | None = None
-                    ) -> Tuple[int, dict[str, str]]:
+    def copy_object(
+        self,
+        src_bucket: str,
+        src_key: str,
+        dst_bucket: str,
+        dst_key: str,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, str]]:
         """copy key from one bucket to another"""
         if headers is None:
-            headers = dict()
+            headers = {}
         else:
             headers = dict(headers)
         (status, resp_headers) = self._s3_copy_request(
@@ -528,7 +548,9 @@ class Connection:
             conn.put_object(bucket, key, new_data, if_match=etag)
         """
         return self._s3_put_request(
-            bucket, key, data,
+            bucket,
+            key,
+            data,
             sha256_hint=sha256_hint,
             checksum_algorithm=checksum_algorithm,
             if_none_match=if_none_match,
@@ -545,7 +567,7 @@ class Connection:
         checksum_algorithm: str | None = None,
         if_none_match: bool = False,
         if_match: str | None = None,
-    ) -> 'PutResult | None':
+    ) -> "PutResult | None":
         """
         Upload an object, returning a PutResult with fields useful for consistency checks.
 
@@ -598,7 +620,9 @@ class Connection:
         """
         try:
             _, resp_headers = self._s3_put_request(
-                bucket, key, data,
+                bucket,
+                key,
+                data,
                 sha256_hint=sha256_hint,
                 checksum_algorithm=checksum_algorithm,
                 if_none_match=if_none_match,
@@ -609,18 +633,18 @@ class Connection:
         h = dict(resp_headers)
 
         # Strip surrounding quotes S3 wraps ETags in
-        etag = h.get('etag', '').strip('"')
+        etag = h.get("etag", "").strip('"')
 
         # checksum confirmation — S3 echoes back whichever algorithm was used
         checksum = (
-            h.get('x-amz-checksum-sha256') or
-            h.get('x-amz-checksum-sha1') or
-            h.get('x-amz-checksum-md5')
+            h.get("x-amz-checksum-sha256")
+            or h.get("x-amz-checksum-sha1")
+            or h.get("x-amz-checksum-md5")
         )
 
         return PutResult(
             etag=etag,
-            version_id=h.get('x-amz-version-id'),
+            version_id=h.get("x-amz-version-id"),
             checksum=checksum,
         )
 
@@ -667,7 +691,13 @@ class Connection:
                 raise_http_resp_error(resp)
             try:
                 data = resp.read()
-            except (ssl.SSLError, RemoteDisconnected, EOFError, ConnectionResetError, TimeoutError):
+            except (
+                ssl.SSLError,
+                RemoteDisconnected,
+                EOFError,
+                ConnectionResetError,
+                TimeoutError,
+            ):
                 self._disconnect()
                 continue
             self._outstanding_response = None  # Response consumed
@@ -675,14 +705,14 @@ class Connection:
         raise ConnectionError("Failed to read list response after retries")
 
     def _s3_get_request(
-            self,
-            bucket: str,
-            key: str,
-            if_match: str | None = None,
-            if_none_match: str | None = None,
-            byte_range: Tuple[int | None, int | None] | None = None,
-            extra_headers: dict[str, str] | None = None,
-    ) -> Tuple[HTTPResponse | None, dict[str, str]]:
+        self,
+        bucket: str,
+        key: str,
+        if_match: str | None = None,
+        if_none_match: str | None = None,
+        byte_range: tuple[int | None, int | None] | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> tuple[HTTPResponse | None, dict[str, str]]:
         """
         Execute a GET request against S3, handling all header construction and
         status validation.
@@ -697,20 +727,20 @@ class Connection:
         headers: dict[str, str] = dict(extra_headers) if extra_headers else {}
 
         # Request checksums in response headers
-        headers['x-amz-checksum-mode'] = 'ENABLED'
+        headers["x-amz-checksum-mode"] = "ENABLED"
 
         # Conditional request headers — quotes required by HTTP protocol
         if if_match:
-            headers['If-Match'] = f'"{if_match}"'
+            headers["If-Match"] = f'"{if_match}"'
         if if_none_match:
-            headers['If-None-Match'] = f'"{if_none_match}"'
+            headers["If-None-Match"] = f'"{if_none_match}"'
 
         # Byte range header
         if byte_range is not None:
             start, end = byte_range
             start_str = "" if start is None else str(start)
             end_str = "" if end is None else str(end)
-            headers['Range'] = f"bytes={start_str}-{end_str}"
+            headers["Range"] = f"bytes={start_str}-{end_str}"
 
         # 206 when a range was requested, 200 for a full object fetch.
         expected_success = 206 if byte_range is not None else 200
@@ -730,9 +760,9 @@ class Connection:
 
         return (resp, resp_headers)
 
-    def _s3_head_request(self, bucket: str, key: str) -> Tuple[int, dict[str, str]]:
+    def _s3_head_request(self, bucket: str, key: str) -> tuple[int, dict[str, str]]:
         # Request checksums in response headers
-        headers = {'x-amz-checksum-mode': 'ENABLED'}
+        headers = {"x-amz-checksum-mode": "ENABLED"}
         resp = self._s3_request("HEAD", bucket, key, {}, headers, "")
         if resp.status != OK:
             raise_http_resp_error(resp)
@@ -740,7 +770,7 @@ class Connection:
         self._outstanding_response = None  # Response consumed
         return (resp.status, resp.getheaders())
 
-    def _s3_delete_request(self, bucket: str, key: str) -> Tuple[int, dict[str, str]]:
+    def _s3_delete_request(self, bucket: str, key: str) -> tuple[int, dict[str, str]]:
         resp = self._s3_request("DELETE", bucket, key, {}, {}, "")
         if resp.status != NO_CONTENT:
             raise_http_resp_error(resp)
@@ -758,7 +788,7 @@ class Connection:
         return results
 
     def _s3_copy_request(self, src_bucket, src_key, dst_bucket, dst_key, headers):
-        headers["x-amz-copy-source"] = "/%s/%s" % (src_bucket, src_key)
+        headers["x-amz-copy-source"] = f"/{src_bucket}/{src_key}"
         headers["x-amz-metadata-directive"] = "REPLACE"
         resp = self._s3_request("PUT", dst_bucket, dst_key, {}, headers, "")
         if resp.status != OK:
@@ -778,7 +808,7 @@ class Connection:
         if_match: str | None = None,
         extra_headers: dict[str, str] | None = None,
         md5_hint=None,
-    ) -> Tuple[int, list]:
+    ) -> tuple[int, list]:
         """
         Execute a PUT request against S3, handling all header construction and
         checksum logic.
@@ -802,7 +832,9 @@ class Connection:
                 # Reuse pre-computed digest — convert bytes to base64
                 checksum_value = b2a_base64(sha256_hint).strip().decode("ascii")
             else:
-                checksum_value = calculate_checksum_if_possible(data, checksum_algorithm)
+                checksum_value = calculate_checksum_if_possible(
+                    data, checksum_algorithm
+                )
                 if not checksum_value:
                     if user_requested_algo:
                         raise ValueError(
@@ -813,11 +845,14 @@ class Connection:
                         checksum_algorithm = None
 
                 # Derive sha256_hint from data so _s3_request can reuse it for signing
-                if checksum_value and checksum_algorithm == "SHA256" and sha256_hint is None:
-                    if isinstance(data, (str, bytes)):
-                        from hashlib import sha256 as _sha256
-                        data_bytes = data.encode("utf-8") if isinstance(data, str) else data
-                        sha256_hint = _sha256(data_bytes).digest()
+                if (
+                    checksum_value
+                    and checksum_algorithm == "SHA256"
+                    and sha256_hint is None
+                    and isinstance(data, (str, bytes))
+                ):
+                    data_bytes = data.encode("utf-8") if isinstance(data, str) else data
+                    sha256_hint = sha256(data_bytes).digest()
 
             if checksum_algorithm and checksum_value:
                 headers["x-amz-checksum-algorithm"] = checksum_algorithm
@@ -837,7 +872,7 @@ class Connection:
             pos = data.tell()
             data.seek(0, 2)  # seek to end
             content_length = data.tell() - pos
-            data.seek(pos)   # seek back to original position
+            data.seek(pos)  # seek back to original position
         elif hasattr(data, "fileno"):
             try:
                 fileno = data.fileno()
@@ -860,7 +895,12 @@ class Connection:
         headers["content-length"] = str(content_length)
 
         resp = self._s3_request(
-            "PUT", bucket, key, {}, headers, data,
+            "PUT",
+            bucket,
+            key,
+            {},
+            headers,
+            data,
             sha256_hint=sha256_hint,
             md5_hint=md5_hint,
         )
@@ -932,8 +972,16 @@ class Connection:
                         md5_hint=md5_hint,
                     )
                     break  # Success, exit retry loop
-                except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError, ValueError,
-                        RemoteDisconnected, ssl.SSLError, EOFError, TimeoutError) as e:
+                except (
+                    ConnectionResetError,
+                    BrokenPipeError,
+                    ConnectionAbortedError,
+                    ValueError,
+                    RemoteDisconnected,
+                    ssl.SSLError,
+                    EOFError,
+                    TimeoutError,
+                ) as e:
                     last_error = e
                     # Connection may be in bad state, disconnect before retry
                     self._disconnect()
@@ -1012,9 +1060,7 @@ class Connection:
                 if self._current_endpoint != host:
                     self._disconnect()
                     cls = HTTPSConnection if self.use_ssl else HTTPConnection
-                    self.conn = cls(
-                        host, self.port, timeout=self.conn_timeout
-                    )
+                    self.conn = cls(host, self.port, timeout=self.conn_timeout)
                     self._current_endpoint = host
             else:
                 host = bucket + "." + self.host
@@ -1102,7 +1148,7 @@ class Connection:
         _conn = self.conn
 
         def get_sock_info():
-            if hasattr(_conn, 'sock') and _conn.sock is not None:
+            if hasattr(_conn, "sock") and _conn.sock is not None:
                 try:
                     fd = _conn.sock.fileno()
                     local_port = _conn.sock.getsockname()[1]
@@ -1128,7 +1174,7 @@ class Connection:
             # Log content info
             content_info = "empty"
             if content:
-                if hasattr(content, 'fileno'):
+                if hasattr(content, "fileno"):
                     try:
                         filestat = fstat(content.fileno())
                         content_info = f"file ({filestat.st_size} bytes)"
@@ -1141,15 +1187,23 @@ class Connection:
 
             logger.debug(
                 "Starting %s request to %s, content: %s, socket: %s",
-                method, resource, content_info, sock_info)
+                method,
+                resource,
+                content_info,
+                sock_info,
+            )
             logger.debug("Request headers: %s", dict(headers))
 
             # Log file position before request if it's a file
-            if hasattr(content, 'tell'):
+            if hasattr(content, "tell"):
                 try:
                     file_pos_before = content.tell()
                     file_id = id(content)  # Python object ID
-                    logger.debug("File object id=%s, position before request: %s", file_id, file_pos_before)
+                    logger.debug(
+                        "File object id=%s, position before request: %s",
+                        file_id,
+                        file_pos_before,
+                    )
                 except Exception:
                     pass
 
@@ -1159,11 +1213,13 @@ class Connection:
             # is retrying with a file handle that was partially/fully consumed by a previous attempt.
             # Note: For non-seekable streams (pipes), caller should handle retries by providing
             # fresh file handles (e.g., farmfs's retryFdIo2 calls getSrcHandle() for each retry).
-            if hasattr(content, 'seek') and hasattr(content, 'tell'):
+            if hasattr(content, "seek") and hasattr(content, "tell"):
                 try:
                     current_pos = content.tell()
                     if current_pos != 0:
-                        logger.debug("File was at position %s, seeking back to 0", current_pos)
+                        logger.debug(
+                            "File was at position %s, seeking back to 0", current_pos
+                        )
                         content.seek(0)
                 except Exception:
                     pass  # If seek fails (non-seekable stream), proceed anyway
@@ -1174,12 +1230,17 @@ class Connection:
             request_call_duration = time() - request_call_start
 
             # Log file position after request
-            if logger.isEnabledFor(DEBUG) and file_pos_before is not None and hasattr(content, 'tell'):
+            if (
+                logger.isEnabledFor(DEBUG)
+                and file_pos_before is not None
+                and hasattr(content, "tell")
+            ):
                 try:
                     file_pos_after = content.tell()
                     logger.debug(
                         "File position after request: %s (read %s bytes)",
-                        file_pos_after, file_pos_after - file_pos_before
+                        file_pos_after,
+                        file_pos_after - file_pos_before,
                     )
                 except Exception:
                     pass
@@ -1201,7 +1262,11 @@ class Connection:
                 sock_info_after = get_sock_info()
                 logger.debug(
                     "Request completed in %.2fs (request: %.2fs, getresponse: %.2fs), status: %s, socket: %s",
-                    total_duration, request_call_duration, getresponse_duration, resp.status, sock_info_after
+                    total_duration,
+                    request_call_duration,
+                    getresponse_duration,
+                    resp.status,
+                    sock_info_after,
                 )
         except (
             ConnectionResetError,
@@ -1211,23 +1276,35 @@ class Connection:
             HTTPException,
         ) as e:
             # Log socket info before disconnect for debugging
-            logger.debug("Request failed with %s: %s, socket: %s", type(e).__name__, e, get_sock_info())
+            logger.debug(
+                "Request failed with %s: %s, socket: %s",
+                type(e).__name__,
+                e,
+                get_sock_info(),
+            )
 
             # Connection is broken, clean it up so next call will reconnect
             self._disconnect()
             raise  # Re-raise for caller to handle/retry
         except Exception as e:
             # Log socket info before disconnect for debugging
-            logger.debug("Request failed with %s: %s, socket: %s", type(e).__name__, e, get_sock_info())
+            logger.debug(
+                "Request failed with %s: %s, socket: %s",
+                type(e).__name__,
+                e,
+                get_sock_info(),
+            )
 
             # For any other exception, also disconnect to ensure clean state
             self._disconnect()
             raise
 
         # Check if server wants us to close the connection
-        connection_header = resp.getheader('Connection', '').lower()
-        if connection_header == 'close':
-            logger.debug("Server sent 'Connection: close', will disconnect after response consumed")
+        connection_header = resp.getheader("Connection", "").lower()
+        if connection_header == "close":
+            logger.debug(
+                "Server sent 'Connection: close', will disconnect after response consumed"
+            )
             # Mark that we need to disconnect after consuming this response
             # We can't disconnect now because caller needs to read the response body
             self._server_requested_close = True
@@ -1268,25 +1345,30 @@ class Connection:
 
             # If server requested close on the last response, disconnect now
             if self._server_requested_close:
-                logger.debug("Disconnecting as requested by server in previous response")
+                logger.debug(
+                    "Disconnecting as requested by server in previous response"
+                )
                 self._disconnect()
                 self._server_requested_close = False
 
     def _connect(self):
         if self.conn is None:
-            _transient = (ConnectionResetError, ConnectionRefusedError,
-                          ssl.SSLError, TimeoutError, OSError)
+            _transient = (
+                ConnectionResetError,
+                ConnectionRefusedError,
+                ssl.SSLError,
+                TimeoutError,
+                OSError,
+            )
             for attempt in range(3):
                 cls = HTTPSConnection if self.use_ssl else HTTPConnection
-                self.conn = cls(
-                    self.host, self.port, timeout=self.conn_timeout
-                )
+                self.conn = cls(self.host, self.port, timeout=self.conn_timeout)
                 self._current_endpoint = self.host
                 try:
                     self.conn.connect()
                     self._connects += 1
                     # Capture socket identity now while it's valid
-                    if hasattr(self.conn, 'sock') and self.conn.sock is not None:
+                    if hasattr(self.conn, "sock") and self.conn.sock is not None:
                         try:
                             fd = self.conn.sock.fileno()
                             local_port = self.conn.sock.getsockname()[1]
@@ -1295,7 +1377,12 @@ class Connection:
                             self._socket_identity = "connected (info unavailable)"
                     return  # Connected successfully
                 except _transient as e:
-                    logger.debug("conn.connect() failed (attempt %d): %s: %s", attempt + 1, type(e).__name__, e)
+                    logger.debug(
+                        "conn.connect() failed (attempt %d): %s: %s",
+                        attempt + 1,
+                        type(e).__name__,
+                        e,
+                    )
                     self.conn = None
                     self._socket_identity = None
                     if attempt == 2:
@@ -1307,18 +1394,31 @@ class Connection:
         if self.conn is not None:
             # Debug logging
             if logger.isEnabledFor(DEBUG):
-                endpoint = self._current_endpoint if hasattr(self, '_current_endpoint') else 'unknown'
+                endpoint = (
+                    self._current_endpoint
+                    if hasattr(self, "_current_endpoint")
+                    else "unknown"
+                )
 
                 # Get socket identity before closing
-                if hasattr(self.conn, 'sock') and self.conn.sock is not None:
+                if hasattr(self.conn, "sock") and self.conn.sock is not None:
                     try:
                         fd = self.conn.sock.fileno()
                         local_port = self.conn.sock.getsockname()[1]
-                        logger.debug("Closing connection to %s - fd=%s local_port=%s", endpoint, fd, local_port)
+                        logger.debug(
+                            "Closing connection to %s - fd=%s local_port=%s",
+                            endpoint,
+                            fd,
+                            local_port,
+                        )
                     except Exception as e:
-                        logger.debug("Closing connection to %s (socket info: %s)", endpoint, e)
+                        logger.debug(
+                            "Closing connection to %s (socket info: %s)", endpoint, e
+                        )
                 else:
-                    logger.debug("Closing connection to %s (socket already closed)", endpoint)
+                    logger.debug(
+                        "Closing connection to %s (socket already closed)", endpoint
+                    )
 
             try:
                 self.conn.close()
@@ -1466,7 +1566,7 @@ LIST_BUCKET_ATTRIBUTES = ["Key", "LastModified", "ETag", "Size", "StorageClass"]
 # Additional checksum attributes (present if object was uploaded with checksums)
 LIST_BUCKET_CHECKSUM_ATTRIBUTES = [
     "ChecksumAlgorithm",  # Which algorithm was used (only field actually returned by ListObjectsV2)
-    "ChecksumType",       # Whether checksum is for full object or composite
+    "ChecksumType",  # Whether checksum is for full object or composite
     # Note: ListObjectsV2 does NOT return actual checksum values (SHA256, CRC32, etc)
     # Use s3head or s3get to retrieve actual checksum values
 ]
@@ -1474,7 +1574,7 @@ LIST_BUCKET_CHECKSUM_ATTRIBUTES = [
 LIST_BUCKET_ALL_ATTRIBUTES = LIST_BUCKET_ATTRIBUTES + LIST_BUCKET_CHECKSUM_ATTRIBUTES
 
 
-def _parse_list_response(xml: str) -> Tuple[list[dict[str, str | None]], str | None]:
+def _parse_list_response(xml: str) -> tuple[list[dict[str, str | None]], str | None]:
     """Parse ListObjectsV2 response."""
     ns = {"ListBucketResult": "http://s3.amazonaws.com/doc/2006-03-01/"}
     ns_str = "{http://s3.amazonaws.com/doc/2006-03-01/}"
@@ -1498,7 +1598,9 @@ API_VERSION = "http://s3.amazonaws.com/doc/2006-03-01/"
 
 
 def _parse_get_service_response(xml: str) -> list[str]:
-    bucket_path = f"{{{API_VERSION}}}Buckets/{{{API_VERSION}}}Bucket/{{{API_VERSION}}}Name"
+    bucket_path = (
+        f"{{{API_VERSION}}}Buckets/{{{API_VERSION}}}Bucket/{{{API_VERSION}}}Name"
+    )
     tree = parse(xml)
     buckets = tree.findall(bucket_path)
     names = [str(b.text) for b in buckets]
@@ -1516,7 +1618,7 @@ def _tag_normalize(name: str) -> str:
         return name
 
 
-def _parse_delete_bulk_response(xml: str) -> Generator[Tuple[str, str], None, None]:
+def _parse_delete_bulk_response(xml: str) -> Generator[tuple[str, str], None, None]:
     actions = parse(xml)
     for action in actions:
         if action is None:
@@ -1537,12 +1639,12 @@ def _calculate_query_arg_str(args: dict[str, str | None]) -> str:
     always returns a string. If no args are present produces the empty string.
     """
     value_args = [
-        "%s=%s" % (quote(arg), quote(value))
+        f"{quote(arg)}={quote(value)}"
         for (arg, value) in list(args.items())
         if value is not None
     ]
     flag_args = [
-        "%s" % quote(arg) for (arg, value) in list(args.items()) if value is None
+        f"{quote(arg)}" for (arg, value) in list(args.items()) if value is None
     ]
     args_str = "&".join(flag_args + value_args)
     if args_str:

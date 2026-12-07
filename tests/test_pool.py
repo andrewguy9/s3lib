@@ -2,18 +2,18 @@
 Tests for ConnectionPool and ConnectionLease.
 """
 
-import pytest
 import threading
 import time
+
+import pytest
+
 from s3lib.pool import ConnectionPool
 
 
 def test_pool_basic_creation():
     """Test basic pool creation and properties."""
     pool = ConnectionPool(
-        access_id="test_key",
-        secret=b"test_secret",
-        max_connections=5
+        access_id="test_key", secret=b"test_secret", max_connections=5
     )
 
     assert pool.max_connections == 5
@@ -30,8 +30,8 @@ def test_pool_context_manager():
     with ConnectionPool(access_id="test", secret=b"secret") as pool:
         assert pool.closed is False
         stats = pool.stats()
-        assert stats['total_connections'] == 0
-        assert stats['closed'] is False
+        assert stats["total_connections"] == 0
+        assert stats["closed"] is False
 
     # After exiting, pool should be closed
     assert pool.closed is True
@@ -42,11 +42,11 @@ def test_pool_stats():
     pool = ConnectionPool(access_id="test", secret=b"secret", max_connections=3)
 
     stats = pool.stats()
-    assert stats['total_connections'] == 0
-    assert stats['available'] == 0
-    assert stats['in_use'] == 0
-    assert stats['max_connections'] == 3
-    assert stats['closed'] is False
+    assert stats["total_connections"] == 0
+    assert stats["available"] == 0
+    assert stats["in_use"] == 0
+    assert stats["max_connections"] == 3
+    assert stats["closed"] is False
 
     pool.close()
 
@@ -56,9 +56,9 @@ def test_lease_context_manager():
     pool = ConnectionPool(access_id="test", secret=b"secret")
 
     # Mock connection since we're not connecting to real S3
-    import unittest.mock as mock
+    from unittest import mock
 
-    with mock.patch('s3lib.Connection') as MockConnection:
+    with mock.patch("s3lib.Connection") as MockConnection:
         mock_conn = mock.MagicMock()
         mock_conn.conn = mock.Mock()
         mock_conn.conn.sock = mock.Mock()
@@ -70,8 +70,8 @@ def test_lease_context_manager():
 
         # After lease, connection should be returned to pool
         stats = pool.stats()
-        assert stats['available'] == 1
-        assert stats['in_use'] == 0
+        assert stats["available"] == 1
+        assert stats["in_use"] == 0
 
     pool.close()
 
@@ -80,9 +80,9 @@ def test_pool_reuse_connection():
     """Test that pool reuses connections (MRU strategy)."""
     pool = ConnectionPool(access_id="test", secret=b"secret", max_connections=5)
 
-    import unittest.mock as mock
+    from unittest import mock
 
-    with mock.patch('s3lib.Connection') as MockConnection:
+    with mock.patch("s3lib.Connection") as MockConnection:
         # Create mock connection
         mock_conn = mock.MagicMock()
         mock_conn.conn = mock.Mock()
@@ -102,7 +102,7 @@ def test_pool_reuse_connection():
 
         # Only one connection should have been created
         assert MockConnection.call_count == 1
-        assert pool.stats()['total_connections'] == 1
+        assert pool.stats()["total_connections"] == 1
 
     pool.close()
 
@@ -113,12 +113,12 @@ def test_pool_max_connections():
         access_id="test",
         secret=b"secret",
         max_connections=2,
-        wait_timeout=1  # Short timeout for test
+        wait_timeout=1,  # Short timeout for test
     )
 
-    import unittest.mock as mock
+    from unittest import mock
 
-    with mock.patch('s3lib.Connection') as MockConnection:
+    with mock.patch("s3lib.Connection") as MockConnection:
         # Create mock connections
         def create_mock_conn():
             mock_conn = mock.MagicMock()
@@ -137,14 +137,13 @@ def test_pool_max_connections():
 
         # Stats should show 2 in use
         stats = pool.stats()
-        assert stats['total_connections'] == 2
-        assert stats['in_use'] == 2
-        assert stats['available'] == 0
+        assert stats["total_connections"] == 2
+        assert stats["in_use"] == 2
+        assert stats["available"] == 0
 
         # Try to acquire 3rd connection - should timeout
-        with pytest.raises(TimeoutError):
-            with pool.lease():
-                pass
+        with pytest.raises(TimeoutError), pool.lease():
+            pass
 
         # Clean up
         lease1.__exit__(None, None, None)
@@ -155,15 +154,12 @@ def test_pool_max_connections():
 
 def test_pool_thread_safety():
     """Test pool is thread-safe for concurrent access."""
-    pool = ConnectionPool(
-        access_id="test",
-        secret=b"secret",
-        max_connections=5
-    )
+    pool = ConnectionPool(access_id="test", secret=b"secret", max_connections=5)
 
-    import unittest.mock as mock
+    from unittest import mock
 
-    with mock.patch('s3lib.Connection') as MockConnection:
+    with mock.patch("s3lib.Connection") as MockConnection:
+
         def create_mock_conn():
             mock_conn = mock.MagicMock()
             mock_conn.conn = mock.Mock()
@@ -197,8 +193,8 @@ def test_pool_thread_safety():
 
         # Pool should have created some connections
         stats = pool.stats()
-        assert stats['total_connections'] > 0
-        assert stats['in_use'] == 0  # All returned
+        assert stats["total_connections"] > 0
+        assert stats["in_use"] == 0  # All returned
 
     pool.close()
 
@@ -209,9 +205,8 @@ def test_pool_closed_raises_error():
     pool.close()
 
     # Attempting to lease from closed pool should raise
-    with pytest.raises(RuntimeError, match="closed"):
-        with pool.lease():
-            pass
+    with pytest.raises(RuntimeError, match="closed"), pool.lease():
+        pass
 
 
 def test_pool_close_idempotent():
@@ -231,9 +226,9 @@ def test_pool_invalid_connection_discarded():
     """Test that connections with unexhausted responses are discarded on return."""
     pool = ConnectionPool(access_id="test", secret=b"secret")
 
-    import unittest.mock as mock
+    from unittest import mock
 
-    with mock.patch('s3lib.Connection') as MockConnection:
+    with mock.patch("s3lib.Connection") as MockConnection:
         # First connection: not ready (outstanding unexhausted response)
         mock_conn = mock.MagicMock()
         mock_conn.is_ready.return_value = False
@@ -279,9 +274,9 @@ def test_lease_returns_on_exception():
     """Test that lease returns connection even on exception."""
     pool = ConnectionPool(access_id="test", secret=b"secret")
 
-    import unittest.mock as mock
+    from unittest import mock
 
-    with mock.patch('s3lib.Connection') as MockConnection:
+    with mock.patch("s3lib.Connection") as MockConnection:
         mock_conn = mock.MagicMock()
         mock_conn.conn = mock.Mock()
         mock_conn.conn.sock = mock.Mock()
@@ -296,19 +291,15 @@ def test_lease_returns_on_exception():
 
         # Connection should still be returned to pool
         stats = pool.stats()
-        assert stats['available'] == 1
-        assert stats['in_use'] == 0
+        assert stats["available"] == 1
+        assert stats["in_use"] == 0
 
     pool.close()
 
 
 def test_pool_repr():
     """Test pool string representation."""
-    pool = ConnectionPool(
-        access_id="test",
-        secret=b"secret",
-        max_connections=10
-    )
+    pool = ConnectionPool(access_id="test", secret=b"secret", max_connections=10)
 
     repr_str = repr(pool)
     assert "ConnectionPool" in repr_str
