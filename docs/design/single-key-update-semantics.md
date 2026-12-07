@@ -86,7 +86,7 @@ The first twelve rows preserve the original discussion. The remaining nine close
 | --- | --- | --- | --- |
 | Set | Any | PutObject | put_object / put_object2 |
 | Set | Absent | PutObject, If-None-Match: * | put_object / put_object2, if_none_match=True |
-| Set | Present | No documented presence-only PUT | — |
+| Set | Present | No; If-Match: * returns 501 in live probe | — |
 | Set | ETag matches | PutObject, If-Match: ETag | put_object / put_object2, if_match=etag |
 | Delete | Any | DeleteObject | delete_object |
 | Delete | Absent | No conditional DELETE for absence | — |
@@ -112,7 +112,7 @@ Evidence: [current Connection implementation](../../s3lib/__init__.py) (reviewed
 
 AWS references: [conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html), [PutObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html), [conditional deletes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-deletes.html), [DeleteObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html), [conditional reads](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-reads.html).
 
-The matrix concerns destination state for single-key body mutations. Conditional copy, multipart completion, conditional bulk delete, and directory-bucket-only size/time delete conditions merit a separate parity inventory. They are not counted as additional rows here. A wildcard PUT If-Match is not documented as a presence test; do not assume HTTP wildcard semantics are implemented there without a service test.
+The matrix concerns destination state for single-key body mutations. Conditional copy, multipart completion, conditional bulk delete, and directory-bucket-only size/time delete conditions merit a separate parity inventory. They are not counted as additional rows here. **Experiment result (2026-12-07, maintainer, real S3):** a PUT with the literal unquoted `If-Match: *` returns HTTP 501 Not Implemented for both existing and absent keys. S3 does not implement this HTTP/1.1 wildcard presence predicate for PUT in the tested configuration. Replace-only remains a composite (HEAD + ETag-conditional PUT); do not attempt to use the wildcard for PUT. The documented wildcard for conditional DELETE is a separate capability. See [raw conditional PUT probe](../../probe_conditional_put.py). The result is maintainer-reported; raw logs were not supplied.
 
 ## 5. Delivery plan
 
