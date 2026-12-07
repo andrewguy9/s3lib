@@ -53,6 +53,20 @@ Continue to support native checksums as an independent facility; do not make the
 
 References: [S3 Object / ETag](https://docs.aws.amazon.com/AmazonS3/latest/API/API_Object.html), [object integrity and ETag calculation](https://docs.aws.amazon.com/AmazonS3/latest/userguide/checking-object-integrity-upload.html), [PutObject checksum and If-Match headers](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html), [conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html).
 
+### State monad: state and observable result
+
+The previous predicate-only model was incomplete: it specified when a mutation is allowed, but not what the caller learns. Model an operation with result type R as a state computation:
+
+    Operation<R> = S -> (R, S)
+
+The input state is the current logical key state; the output is a pair of observable result and resulting state. For example, an unconditional delete and a delete conditioned on presence can both leave the key absent, but only the latter can report whether an object was present at its decision point.
+
+Two operations are semantically equivalent if, for every input state, their resulting states and meaningful observable results are equivalent. HTTP status, S3 error code, relevant headers (such as the new ETag), and returned data may carry information. Request IDs, timing and resource costs are separate diagnostics, not equality of semantic results. An adapter may translate a status into a typed result or exception, but must not erase distinctions required by the contract.
+
+State computations compose by passing the resulting state to the next computation and making the first result available to select that computation (the state monad's bind). This is a specification model, not a proposal to implement a monad framework in Python. A sequence of remote requests is not automatically atomic: other clients can interleave. The composite must use an atomic conditional commit or a valid observation as its linearization point. An outcome describes that point, not a guarantee that the state remains unchanged after return.
+
+The deterministic tables below describe normal, authorized, uncontended execution. Real S3 also has conflict, permission, transport and ambiguous-commit outcomes; those are not ordinary predicate failures. The extended result model is discussed below.
+
 ### Effects
 
 - **Set:** store a caller-supplied value. This is independent of the current value.
@@ -77,6 +91,42 @@ The initial discussion identified four conditions: any state, absent, present, a
 | Never (empty set) | no | no | no |
 
 The last condition is a trivial local rejection, not a useful remote operation. The other seven are all the nonempty predicates expressible over this partition. This is a bounded universe for the stated model, not a claim to cover arbitrary byte predicates, multiple validators, timestamps, metadata or every HTTP extension. The seven nontrivial conditions are the agreed semantic domain for this design (reviewed 2026-12-06). The public API surface that covers them remains to be selected.
+
+### Complete abstract transition table
+
+Each cell is (result, resulting state). A denotes absence; M and D denote the original present state with matching and different ETag respectively. W is the supplied new value; F(A), F(M), F(D) denote the caller's transformation of the actual input state, not just its class. A successful set/derive may write identical content. Results here are proposed logical categories, not invented HTTP codes.
+
+- OK: requested effect accepted.
+- NO: predicate rejected, with no mutation by this operation.
+- CHECK: successful absence assertion; no mutation. It is a successful logical delete of an already absent key, distinguished here to make the degenerate path visible. Whether to expose CHECK separately from OK depends on the information actually available and the selected result contract.
+
+| Effect | Predicate | A | M | D |
+| --- | --- | --- | --- | --- |
+| Set | Any | OK, W | OK, W | OK, W |
+| Set | Absent | OK, W | NO, M | NO, D |
+| Set | Present | NO, A | OK, W | OK, W |
+| Set | Matches | NO, A | OK, W | NO, D |
+| Set | Present and differs | NO, A | NO, M | OK, W |
+| Set | Absent or differs | OK, W | NO, M | OK, W |
+| Set | Absent or matches | OK, W | OK, W | NO, D |
+| Delete | Any | OK, A | OK, A | OK, A |
+| Delete | Absent | CHECK, A | NO, M | NO, D |
+| Delete | Present | NO, A | OK, A | OK, A |
+| Delete | Matches | NO, A | OK, A | NO, D |
+| Delete | Present and differs | NO, A | NO, M | OK, A |
+| Delete | Absent or differs | CHECK, A | NO, M | OK, A |
+| Delete | Absent or matches | CHECK, A | OK, A | NO, D |
+| Derive | Any | OK, F(A) | OK, F(M) | OK, F(D) |
+| Derive | Absent | OK, F(A) | NO, M | NO, D |
+| Derive | Present | NO, A | OK, F(M) | OK, F(D) |
+| Derive | Matches | NO, A | OK, F(M) | NO, D |
+| Derive | Present and differs | NO, A | NO, M | OK, F(D) |
+| Derive | Absent or differs | OK, F(A) | NO, M | OK, F(D) |
+| Derive | Absent or matches | OK, F(A) | OK, F(M) | NO, D |
+
+This table is a minimum result specification. NO is intentionally refined where native S3 results distinguish missing from mismatch, as in the next table. Do not infer that every abstract result is obtainable from every native request.
+
+Delete-only-if-absent is degenerate: it never changes state and reduces to an absence assertion (HEAD), not a new mutation verb. Unconditional delete and delete-only-if-present have the same logical final state in every normal case but different observable results. Conditional delete is useful precisely because the response can distinguish whether an object was removed. Completeness means covering observable semantics, not introducing a method for every row.
 
 ## 4. Coverage matrix
 
@@ -114,17 +164,80 @@ AWS references: [conditional writes](https://docs.aws.amazon.com/AmazonS3/latest
 
 The matrix concerns destination state for single-key body mutations. Conditional copy, multipart completion, conditional bulk delete, and directory-bucket-only size/time delete conditions merit a separate parity inventory. They are not counted as additional rows here. **Experiment result (2026-12-07, maintainer, real S3):** a PUT with the literal unquoted `If-Match: *` returns HTTP 501 Not Implemented for both existing and absent keys. S3 does not implement this HTTP/1.1 wildcard presence predicate for PUT in the tested configuration. Replace-only remains a composite (HEAD + ETag-conditional PUT); do not attempt to use the wildcard for PUT. The documented wildcard for conditional DELETE is a separate capability. See [raw conditional PUT probe](../../probe_conditional_put.py). The result is maintainer-reported; raw logs were not supplied.
 
+### Native S3 state/result matrix
+
+Each cell is (HTTP status, resulting logical state). Assume an existing general-purpose bucket, unversioned objects, adequate permissions, valid input and no competing request. W is the new value. For successful PUT, preserve the returned new ETag and other relevant headers. For DELETE, preserve the status and relevant headers. The documented normal paths are:
+
+| Native request | A: absent | M: matches e | D: differs from e |
+| --- | --- | --- | --- |
+| PUT | 200, W | 200, W | 200, W |
+| PUT If-None-Match: * | 200, W | 412, M | 412, D |
+| PUT If-Match: e | 404, A | 200, W | 412, D |
+| DELETE | 204, A | 204, A | 204, A |
+| DELETE If-Match: * | 404, A | 204, A | 204, A |
+| DELETE If-Match: e | 404, A | 204, A | 412, D |
+
+Sources: [AWS conditional writes, behavior](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html), [PutObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html), [AWS conditional deletes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-deletes.html), [DeleteObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html). The conditional-delete guide describes Not Found when either precondition encounters a nonexistent object; its wording around concurrent deletes and bulk operations is not entirely precise. Treat the missing-key DELETE status as a documented expectation to spot-check on real S3, not a live-verified guarantee. A current delete marker can produce 412 for wildcard DELETE; do not generalize the unversioned table to versioned buckets.
+
+PUT If-Match: * is not a native row: the maintainer's live test returned 501. Unsupported headers are not predicate failures.
+
+The useful information in the native results is operation-specific:
+
+- Unconditional PUT success does not say whether the object was created or replaced; unconditional DELETE success does not say whether an object existed.
+- Create-only PUT: 200 means creation accepted; 412 means an object was present when the condition was evaluated.
+- ETag-conditional PUT and DELETE: 200/204 means the matching object was replaced/deleted; 412 means a mismatch in the normal present-object case; 404 means missing in the normal existing-bucket case.
+- Presence-conditional DELETE: 204 indicates removal of a present object; missing-key rejection indicates absence at the evaluation point.
+- A status alone is not a universal state classifier. For example, 404 may also indicate a missing bucket; preserve the S3 error code and relevant context when available.
+
+### Observations are state computations too
+
+HEAD and GET do not change the logical key state. They return information about it. This is why a HEAD can implement the degenerate absence assertion and why conditional reads are useful primitives for composites.
+
+| Request | A | M | D |
+| --- | --- | --- | --- |
+| HEAD | 404, A | 200 + metadata, M | 200 + metadata, D |
+| GET | 404, A | 200 + body/metadata, M | 200 + body/metadata, D |
+| GET/HEAD If-Match: e | 404, A | 200 + requested data, M | 412, D |
+| GET/HEAD If-None-Match: e | 404, A | 304, M | 200 + requested data, D |
+
+These are normal expected paths; HEAD/GET of a missing key can return 403 rather than 404 without ListBucket permission. A HEAD response may lack a detailed S3 error body. Conditional read missing-key precedence should be spot-checked if relied upon. Sources: [conditional reads](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-reads.html), [GetObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html), [HeadObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html).
+
+### Exceptional outcomes and preservation of information
+
+- 409 Conflict (including ConditionalRequestConflict where applicable): a competing operation interfered. Do not claim a particular final state or equate this with a rejected caller predicate. Re-observe or report contention under an explicit policy.
+- 403: access denied or insufficient information to distinguish missing from forbidden; not proof of presence or absence.
+- 404: interpret in request context; preserve NoSuchKey versus NoSuchBucket when available.
+- 412: preserve the original condition and status. Do not infer a unique state without considering the operation and bucket configuration.
+- 304: conditional read did not return a new representation; not equivalent to 412.
+- Transport failure or lost response: mutation may have committed; report unknown outcome unless established otherwise. Do not blindly retry a non-idempotent operation.
+
+The state monad's deterministic normal-path model is extended operationally with these failure outcomes and possible external transitions. No claim is made that the client can know the actual final remote state after an ambiguous commit.
+
+### Current s3lib result-surface audit
+
+Inspection of [Connection](../../s3lib/__init__.py) shows that parity is about results as well as request headers:
+
+| API | Current behavior | Design implication |
+| --- | --- | --- |
+| put_object | Success status/headers; 412 raises PreconditionFailed | Preserve the conditional result and distinguish other errors |
+| put_object2 | Success PutResult; 412 becomes None | A convenient adapter, not a complete status-preserving primitive |
+| delete_object | Success status/headers; no condition parameter; non-204 goes through error helper | Add native conditions and retain rejection information |
+| head_object | Returns headers on success, discards success status; non-200 goes through error helper | Need an observation path that can distinguish missing, forbidden and other errors |
+| get_object / get_object2 | Underlying GET maps both 304 and 412 to no response stream plus headers | Distinct status semantics must remain available; inspect compatibility before changing adapters |
+
+Do not assume exceptions are necessarily lossy: inspect their actual fields and the public contracts before choosing a result representation. Keep compatibility where possible; a status-preserving primitive plus convenience adapters is a candidate, not an approved API. The native mutation count remains six, four exposed by current request interfaces; result parity is a separate acceptance requirement.
+
 ## 5. Delivery plan
 
 Let L be the set of directly exposed s3lib semantics, S the documented native S3 subset, and T the target semantic universe defined above. Today L is a proper subset of S, which is a proper subset of T.
 
 ### Milestone 1: native parity (L = S)
 
-Expose the two missing single-key conditional delete forms: present and matching ETag. Preserve the unconditional delete behavior. Pass the condition through the signed request, with wildcard and literal ETag encoding distinguished. No preliminary observation or emulation is needed. Audit response/status behavior and consistency with the existing PUT interfaces before choosing signatures. Check native conditional bulk delete, copy and multipart support separately rather than silently expanding the scope of this single-key table.
+Expose the two missing single-key conditional delete forms: present and matching ETag. Achieve result parity as well as request parity: retain meaningful native status, error and response-header distinctions without forcing callers to issue another request. Preserve the unconditional delete behavior. Pass the condition through the signed request, with wildcard and literal ETag encoding distinguished. No preliminary observation or emulation is needed. Audit response/status behavior and consistency with the existing PUT interfaces before choosing signatures. Check native conditional bulk delete, copy and multipart support separately rather than silently expanding the scope of this single-key table.
 
 ### Milestone 2: semantic completeness (L expanded by composites = T)
 
-Add only the smallest composable basis necessary to cover the remaining semantics. Every composite must preserve the same logical correctness guarantees as a native operation within the state model. It may incur additional requests; callers must knowingly select that cost. Do not claim a single atomic S3 request where there is a client-side algorithm. A successful conditional commit can nevertheless be atomic at the logical-key level.
+Add only the smallest composable basis necessary to cover the remaining semantics. Every composite must preserve its specified state transition and observable result within the state model. Do not manufacture HTTP statuses for local decisions: a composite result can be a logical outcome plus the relevant underlying response(s), with bounded storage. It may incur additional requests; callers must knowingly select that cost. Do not claim a single atomic S3 request where there is a client-side algorithm. A successful conditional commit can nevertheless be atomic at the logical-key level.
 
 ## 6. Candidate composite construction (not a public API proposal)
 
@@ -137,7 +250,7 @@ A general approach is optimistic concurrency control:
 
 This construction is a candidate demonstration of coverage by inspection, not yet a validated implementation. The compare-and-commit step must use an atomic service-side condition; a HEAD followed by an unconditional PUT or DELETE is not sufficient.
 
-For an absent-only delete, the proposed semantics are an assertion of absence with no state change, not a demand to create a version-history delete marker. This is race-safe as a logical-key no-op but is not a promise that the key remains absent after the call returns. Likewise a no-op set when the desired state is already observed can linearize at the observation. Whether to expose a separate ensure-value operation (avoid unnecessary transfer/writes) is open; if it compares fingerprints, use the native S3 ETag model and a caller-supplied or otherwise already available compatible ETag. Do not add a stronger fingerprint scheme or fetch object bodies merely to strengthen equality.
+For an absent-only delete, the semantics reduce to an assertion of absence with no state change, not a demand to create a version-history delete marker. This is race-safe as a logical-key no-op but is not a promise that the key remains absent after the call returns. Likewise a no-op set when the desired state is already observed can linearize at the observation. Whether to expose a separate ensure-value operation (avoid unnecessary transfer/writes) is open; if it compares fingerprints, use the native S3 ETag model and a caller-supplied or otherwise already available compatible ETag. Do not add a stronger fingerprint scheme or fetch object bodies merely to strengthen equality.
 
 ## 7. Resource cost contracts
 
@@ -231,7 +344,7 @@ The immediate goal is simple, inspectable code. Use ordinary code review and a s
 
 ### Review by inspection
 
-- Every public operation has a defined effect, condition, result and resource cost contract (memory, compute, requests, directional transit and connection lifetime).
+- Every public operation has a defined effect, condition, result (including distinguishable rejection paths) and resource cost contract (memory, compute, requests, directional transit and connection lifetime).
 - Native operations directly use the native request; composites are short, explicit sequences of existing primitives. Verify that every mutation based on an observation is guarded by the appropriate atomic service-side condition.
 - Follow each control path, including rejection and exceptions: no hidden whole-object buffers, unbounded accumulation, unsafe retries or leaked response/lease. Complete or safely close each response before reusing its connection.
 - Preserve existing behavior and use existing tests for ordinary regression coverage. Add focused tests for new conditional delete headers and success/rejection behavior, plus a representative conflicting update when implementing composites. Do not require an exhaustive test suite for every Cartesian-product row or a new concurrency test harness.
@@ -253,7 +366,7 @@ Use the existing logs to explain deviations (redirect, retry, server close, etc.
 ## 9. Open design questions and deferred work
 
 - Select a minimal API basis covering the agreed predicate universe, including the distinction between present-and-different and absent-or-different.
-- Define the result model (applied, no-op, condition false, conflict, unknown outcome), retry ownership and whether the caller can supply a replayable streaming transformation. A callback may run more than once; external side effects cannot be made atomic with S3 by this algorithm.
+- Select the public result representation and compatibility adapters for the state/result model (applied, no-op, missing, mismatch, other condition false, conflict, unknown outcome), retry ownership and whether the caller can supply a replayable streaming transformation. A callback may run more than once; external side effects cannot be made atomic with S3 by this algorithm.
 - Decide how to express desired-state reconciliation (skip writes when the desired ETag is already observed) and how the caller supplies a compatible desired ETag when needed. Use native ETag equality; stronger fingerprinting, metadata equality and revision identity are explicitly outside this design.
 - Spot-check AWS behavior relevant to each implementation milestone (including absence, permissions and conflict responses). Version-history semantics remain out of scope. Do not generalize to S3-compatible providers without checking their guarantees.
 - Keep prefix/multi-key rectification separate. It must preserve bounded memory; a candidate is a streaming merge of sorted desired keys and a sorted listing. A sequence of single-key commits is not an atomic multi-key transaction.
