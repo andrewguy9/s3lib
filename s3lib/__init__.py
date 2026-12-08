@@ -452,13 +452,13 @@ class Connection:
         """get a public url for the object in the bucket."""
         return proto + "://" + self.host + "/" + bucket + "/" + key
 
-    def head_object(self, bucket: str, key: str) -> dict[str, str]:
+    def head_object(self, bucket: str, key: str) -> list[tuple[str, str]]:
         # TODO head is not returning status.
         """get request metadata for key in bucket"""
         _status, headers = self._s3_head_request(bucket, key)
         return headers
 
-    def delete_object(self, bucket: str, key: str) -> tuple[int, dict[str, str]]:
+    def delete_object(self, bucket: str, key: str) -> tuple[int, list[tuple[str, str]]]:
         """delete key from bucket"""
         status, headers = self._s3_delete_request(bucket, key)
         return (status, headers)
@@ -479,7 +479,7 @@ class Connection:
         dst_bucket: str,
         dst_key: str,
         headers: dict[str, str] | None = None,
-    ) -> tuple[int, dict[str, str]]:
+    ) -> tuple[int, list[tuple[str, str]]]:
         """copy key from one bucket to another"""
         if headers is None:
             headers = {}
@@ -653,7 +653,7 @@ class Connection:
     # Http request Functions #
     ##########################
 
-    def _s3_get_service_request(self) -> str:
+    def _s3_get_service_request(self) -> bytes:
         resp = self._s3_request("GET", None, None, {}, {}, "")
         if resp.status != OK:
             raise_http_resp_error(resp)
@@ -668,7 +668,7 @@ class Connection:
         start_after: str | None = None,
         prefix: str | None = None,
         max_keys: int | None = None,
-    ) -> str:
+    ) -> bytes:
         """List bucket using ListObjectsV2 API."""
         args: dict[str, str | None] = {}
         # v2 API requires list-type=2
@@ -761,7 +761,7 @@ class Connection:
 
         return (resp, resp_headers)
 
-    def _s3_head_request(self, bucket: str, key: str) -> tuple[int, dict[str, str]]:
+    def _s3_head_request(self, bucket: str, key: str) -> tuple[int, list[tuple[str, str]]]:
         # Request checksums in response headers
         headers = {"x-amz-checksum-mode": "ENABLED"}
         resp = self._s3_request("HEAD", bucket, key, {}, headers, "")
@@ -771,7 +771,7 @@ class Connection:
         self._outstanding_response = None  # Response consumed
         return (resp.status, resp.getheaders())
 
-    def _s3_delete_request(self, bucket: str, key: str) -> tuple[int, dict[str, str]]:
+    def _s3_delete_request(self, bucket: str, key: str) -> tuple[int, list[tuple[str, str]]]:
         resp = self._s3_request("DELETE", bucket, key, {}, {}, "")
         if resp.status != NO_CONTENT:
             raise_http_resp_error(resp)
@@ -926,7 +926,7 @@ class Connection:
         content: CONTENT,
         sha256_hint: bytes | None = None,
         md5_hint: bytes | None = None,
-    ):
+    ) -> HTTPResponse:
         """
         Make an S3 request using AWS Signature Version 4.
 
@@ -1031,7 +1031,7 @@ class Connection:
         content: CONTENT,
         sha256_hint: bytes | None = None,
         md5_hint: bytes | None = None,
-    ):
+    ) -> HTTPResponse:
         """
         Inner request method that performs a single S3 request.
         Called by _s3_request which handles redirect retries.
@@ -1572,7 +1572,7 @@ LIST_BUCKET_CHECKSUM_ATTRIBUTES = [
 LIST_BUCKET_ALL_ATTRIBUTES = LIST_BUCKET_ATTRIBUTES + LIST_BUCKET_CHECKSUM_ATTRIBUTES
 
 
-def _parse_list_response(xml: str) -> tuple[list[dict[str, str | None]], str | None]:
+def _parse_list_response(xml: bytes) -> tuple[list[dict[str, str | None]], str | None]:
     """Parse ListObjectsV2 response."""
     ns = {"ListBucketResult": "http://s3.amazonaws.com/doc/2006-03-01/"}
     ns_str = "{http://s3.amazonaws.com/doc/2006-03-01/}"
@@ -1595,7 +1595,7 @@ def _parse_list_response(xml: str) -> tuple[list[dict[str, str | None]], str | N
 API_VERSION = "http://s3.amazonaws.com/doc/2006-03-01/"
 
 
-def _parse_get_service_response(xml: str) -> list[str]:
+def _parse_get_service_response(xml: bytes) -> list[str]:
     bucket_path = (
         f"{{{API_VERSION}}}Buckets/{{{API_VERSION}}}Bucket/{{{API_VERSION}}}Name"
     )
