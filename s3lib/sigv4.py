@@ -176,7 +176,7 @@ def derive_signing_key(
         bytes: The derived signing key (32 bytes)
     """
 
-    def _sign(key, msg):
+    def _sign(key: bytes, msg: str) -> bytes:
         """Helper to create HMAC-SHA256."""
         return hmac_new(key, msg.encode("utf-8"), sha256).digest()
 
@@ -218,7 +218,7 @@ def sign_request_v4(
     headers: dict[str, str],
     payload_hash: str,
     access_key_id: str,
-    secret_key,
+    secret_key: bytes,
     region: str,
     service: str,
     timestamp: str,

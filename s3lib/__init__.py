@@ -1154,7 +1154,7 @@ class Connection:
         assert self.conn is not None
         _conn = self.conn
 
-        def get_sock_info():
+        def get_sock_info() -> str:
             if hasattr(_conn, "sock") and _conn.sock is not None:
                 try:
                     fd = _conn.sock.fileno()
@@ -1326,7 +1326,7 @@ class Connection:
     ###########################
     # S3 Connection Functions #
     ###########################
-    def _is_response_consumed(self, resp):
+    def _is_response_consumed(self, resp: HTTPResponse) -> bool:
         """Check if an HTTPResponse has been fully consumed."""
         return resp.isclosed()
 
@@ -1397,7 +1397,7 @@ class Connection:
         else:
             assert self._current_endpoint is not None
 
-    def _disconnect(self):
+    def _disconnect(self) -> None:
         if self.conn is not None:
             # Debug logging
             if logger.isEnabledFor(DEBUG):
@@ -1451,7 +1451,7 @@ def sign(secret, string_to_sign):
     return b2a_base64(hashed.digest()).strip()
 
 
-def sign_content_if_possible(content):
+def sign_content_if_possible(content: CONTENT) -> str:
     # TODO if the content is a proper file, it would also be possible.
     if content != "" and isinstance(content, (str, bytes)):
         return sign_content(content)
@@ -1459,7 +1459,7 @@ def sign_content_if_possible(content):
         return ""
 
 
-def sign_content(content):
+def sign_content(content: bytes | str) -> str:
     if isinstance(content, str):
         content = content.encode("utf-8")
     return b2a_base64(md5(content).digest()).strip().decode("ascii")
