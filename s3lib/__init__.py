@@ -1138,13 +1138,11 @@ class Connection:
 
         headers["Authorization"] = authorization_header
 
-        if self.conn is None:
-            raise RuntimeError("Attempted to make request without opening connection.")
-
         # Make the HTTP request
         request_start = time()
 
         # Helper to get socket info
+        assert self.conn is not None
         _conn = self.conn
 
         def get_sock_info():
