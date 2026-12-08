@@ -1460,6 +1460,8 @@ def sign_content_if_possible(content):
 
 
 def sign_content(content):
+    if isinstance(content, str):
+        content = content.encode("utf-8")
     return b2a_base64(md5(content).digest()).strip().decode("ascii")
 
 
