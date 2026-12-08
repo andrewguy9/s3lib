@@ -924,8 +924,8 @@ class Connection:
         args,
         headers,
         content: CONTENT,
-        sha256_hint=None,
-        md5_hint=None,
+        sha256_hint: bytes | None = None,
+        md5_hint: bytes | None = None,
     ):
         """
         Make an S3 request using AWS Signature Version 4.
@@ -1029,8 +1029,8 @@ class Connection:
         args,
         headers,
         content: CONTENT,
-        sha256_hint=None,
-        md5_hint=None,
+        sha256_hint: bytes | None = None,
+        md5_hint: bytes | None = None,
     ):
         """
         Inner request method that performs a single S3 request.
