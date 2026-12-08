@@ -454,12 +454,18 @@ class Connection:
 
     def head_object(self, bucket: str, key: str) -> list[tuple[str, str]]:
         # TODO head is not returning status.
-        """get request metadata for key in bucket"""
+        """Get object metadata for key in bucket.
+
+        Returns the response headers as a list of (name, value) pairs.
+        """
         _status, headers = self._s3_head_request(bucket, key)
         return headers
 
     def delete_object(self, bucket: str, key: str) -> tuple[int, list[tuple[str, str]]]:
-        """delete key from bucket"""
+        """Delete key from bucket.
+
+        Returns (status, headers) where headers is a list of (name, value) pairs.
+        """
         status, headers = self._s3_delete_request(bucket, key)
         return (status, headers)
 
@@ -480,7 +486,10 @@ class Connection:
         dst_key: str,
         headers: dict[str, str] | None = None,
     ) -> tuple[int, list[tuple[str, str]]]:
-        """copy key from one bucket to another"""
+        """Copy key from one bucket to another.
+
+        Returns (status, headers) where headers is a list of (name, value) pairs.
+        """
         if headers is None:
             headers = {}
         else:
