@@ -1,6 +1,6 @@
 # Single-key update semantics
 
-Status: draft for discussion (2026-12-06). This document specifies the problem and requirements before selecting public API names or implementation mechanics.
+Status: draft for discussion; architecture direction agreed 2026-12-08. This document specifies the semantics, resource requirements and internal/public layering before selecting exact signatures or implementation mechanics.
 
 ## 1. Motivation
 
@@ -9,6 +9,8 @@ s3lib is a general-purpose platform library, not an application-specific storage
 The original motivation for s3lib was a bucket whose listing was larger than host memory. An implementation that accumulates the entire listing before returning it is not acceptable. Streaming and bounded auxiliary memory are foundational properties, not optional optimizations.
 
 Many s3lib callers also have tight latency budgets. A native conditional request and a client-side sequence of requests can express the same logical effect, but have materially different latency, bandwidth, permissions and conflict behavior. The library must expose that distinction, allowing callers to decide whether the extra capability justifies the cost. Connection reuse is a foundational performance property: TCP/TLS negotiation with S3 is particularly expensive for West Coast clients talking to distant endpoints. A sequence of requests should normally use the same established connection, rather than paying for a new connection on each request.
+
+The architectural opportunity is to make the existing private I/O layer a universal foundation for state computations, rather than implementing response handling, transport policy and connection hygiene independently for each public verb. Existing public contracts remain stable; new numbered public interfaces can expose richer semantics without breaking existing applications.
 
 HTTP/1.1 is the inspiration: PUT and DELETE describe effects, while conditional request headers describe when those effects are permitted. See [RFC 2616 §§9.6–9.7, 14.24, 14.26](https://www.rfc-editor.org/rfc/rfc2616.html), [RFC 7232](https://www.rfc-editor.org/rfc/rfc7232.html) and [RFC 9110 §§8.8, 9.3.4–9.3.5, 13](https://www.rfc-editor.org/rfc/rfc9110.html). We borrow this separation, not the assumption that every HTTP precondition is implemented by S3 or that HTTP defines all possible state transformations.
 
@@ -24,6 +26,7 @@ All of the following are mandatory (AND, not a priority ordering).
 6. **Generality.** Do not embed application-specific schemas, equality rules, merge policies or assumptions about the data. Define the operation before naming it.
 7. **Connection reuse.** Reuse an existing healthy connection wherever possible, including across requests within a composite and across successive operations. Do not introduce extra TCP/TLS handshakes, nested connection leases, or outstanding responses unnecessarily. A completed response must leave its connection ready for reuse; an abandoned or failed stream must release its resources promptly, closing an unsafe connection rather than silently draining an arbitrarily large body. Preserve existing stream and pool ownership conventions.
 8. **Simplicity and inspectability.** Keep the implementation small and explicit enough that its memory, compute, request, transit, connection-lifetime and concurrency properties can be established by reading the code. Prefer straightforward composition of existing primitives and existing diagnostics. Formal verification, exhaustive concurrency harnesses and new instrumentation are not prerequisites for this phase.
+9. **Public backward compatibility.** Preserve existing public function signatures, return shapes, exceptions and observable behavior. Private underscore-prefixed functions are internal contracts and may be refactored together. When a richer public contract is needed, follow the existing numbered-function convention (for example put_object3 alongside put_object and put_object2), rather than changing an existing contract. Any existing correctness defect that cannot be fixed compatibly must be called out explicitly; do not silently change legacy behavior.
 
 ## 3. Scope and state model
 
@@ -60,6 +63,8 @@ The previous predicate-only model was incomplete: it specified when a mutation i
     Operation<R> = S -> (R, S)
 
 The input state is the current logical key state; the output is a pair of observable result and resulting state. For example, an unconditional delete and a delete conditioned on presence can both leave the key absent, but only the latter can report whether an object was present at its decision point.
+
+The full native observable result is the HTTP response: R_http = (status, headers, body), with the body represented as a stream where appropriate. The status is only one component of the result. A public API can project this result into a smaller typed value or exception, but a complete native interface must retain access to the original information without another S3 request.
 
 Two operations are semantically equivalent if, for every input state, their resulting states and meaningful observable results are equivalent. HTTP status, S3 error code, relevant headers (such as the new ETag), and returned data may carry information. Request IDs, timing and resource costs are separate diagnostics, not equality of semantic results. An adapter may translate a status into a typed result or exception, but must not erase distinctions required by the contract.
 
@@ -189,6 +194,26 @@ The useful information in the native results is operation-specific:
 - Presence-conditional DELETE: 204 indicates removal of a present object; missing-key rejection indicates absence at the evaluation point.
 - A status alone is not a universal state classifier. For example, 404 may also indicate a missing bucket; preserve the S3 error code and relevant context when available.
 
+### Observable response values beyond status
+
+The response is not just a success/failure flag. Native response headers may carry a fingerprint of the resulting state, a version identifier, a checksum or other metadata. Retain the complete headers rather than hard-coding a whitelist at the I/O boundary. The following is an inventory of useful documented successful-response values, not a promise that every header appears on every request.
+
+| Observable value | PUT | DELETE | HEAD | GET |
+| --- | --- | --- | --- | --- |
+| HTTP status | Yes | Yes | Yes | Yes |
+| ETag | New object | — | Observed object | Observed object |
+| Version ID | New version, if applicable | Deleted version or delete-marker version, if applicable | Observed version, if applicable | Observed version, if applicable |
+| Last-Modified | — | — | Observed object | Observed object |
+| Object checksum / checksum type | When returned | — | When returned/requested | When returned/requested |
+| Object content length | Not generally returned as object size | — | Observed object | Response body length (range-dependent) |
+| Delete marker information | — | When applicable | When applicable | When applicable |
+| Object metadata | — | — | When returned | When returned |
+| Object body | — | — | — | Stream |
+
+PUT does not document returning the previous ETag. For an ETag-conditional successful mutation, the old fingerprint is known from the supplied condition, not a second ETag returned by the server. Unconditional mutation does not establish the previous fingerprint. A rejected conditional mutation is not documented to return the actual current ETag; do not rely on this or assume it can replace a HEAD. A small live probe may be useful later. Preserve any headers and error body actually returned, including S3 error codes and request identifiers, even when the public convenience API does not use them.
+
+Version IDs and delete-marker information should pass through intact even though version-history transitions are outside this project's logical-key state model. Native checksum support remains independent of ETag comparison. References: [PutObject response syntax](https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutObject.html), [DeleteObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_DeleteObject.html), [HeadObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_HeadObject.html), [GetObject](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html). This inventory is documentation-based; failure-header behavior has not been verified experimentally.
+
 ### Observations are state computations too
 
 HEAD and GET do not change the logical key state. They return information about it. This is why a HEAD can implement the degenerate absence assertion and why conditional reads are useful primitives for composites.
@@ -225,13 +250,82 @@ Inspection of [Connection](../../s3lib/__init__.py) shows that parity is about r
 | head_object | Returns headers on success, discards success status; non-200 goes through error helper | Need an observation path that can distinguish missing, forbidden and other errors |
 | get_object / get_object2 | Underlying GET maps both 304 and 412 to no response stream plus headers | Distinct status semantics must remain available; inspect compatibility before changing adapters |
 
-Do not assume exceptions are necessarily lossy: inspect their actual fields and the public contracts before choosing a result representation. Keep compatibility where possible; a status-preserving primitive plus convenience adapters is a candidate, not an approved API. The native mutation count remains six, four exposed by current request interfaces; result parity is a separate acceptance requirement.
+The existing [raise_http_resp_error helper](../../s3lib/utils.py) reads the error body and raises ValueError containing formatted response information rather than a structured status/header/body result. The current PUT helper consumes the 412 response body and raises PreconditionFailed; the current GET helper maps 304 and 412 to the same no-stream representation. These are examples of interpretation occurring below the public compatibility boundary. Move interpretation upward as needed while retaining the legacy public behavior. The precise new result representation is still open. The native mutation count remains six, four exposed by current request interfaces; result parity is a separate acceptance requirement.
 
-## 5. Delivery plan
+## 5. Architecture: universal private I/O, stable public APIs
+
+This is a refactor of the existing few layers, not an additional framework or an independent HTTP client. Keep the software simple enough to verify by inspection. The internal contract is ours to change; the public contract belongs to existing applications.
+
+    Existing public functions       New numbered public functions
+    (legacy result/exception API)  (complete native HTTP/S3 semantics)
+                     |                |
+                     +-------+--------+
+                             |
+                 Private operation functions
+             _s3_put_request, _s3_get_request,
+             _s3_head_request, _s3_delete_request, ...
+                             |
+                       _s3_request
+                             |
+                    _s3_request_inner
+                             |
+                     HTTP/TLS connection
+
+The diagram describes responsibilities, not a requirement to preserve every private function or signature. Consolidate or remove redundant private helpers if that makes the code smaller. Do not add a generic monad class, middleware framework, new connection pool, or another layer merely to implement the mathematical model.
+
+### Universal I/O contract
+
+The I/O layer is responsible for making an HTTP exchange and returning its observable result without deciding whether the application-level state operation succeeded.
+
+- Accept the method, target, query arguments, headers and streaming/replayable content needed to express a native request. Preserve the distinction between literal wildcard and quoted ETag; signing must use the actual transmitted header values.
+- Return a valid HTTP response regardless of status, including 304, 404, 409, 412, 501 and other error statuses. A complete HTTP rejection is not itself a transport failure. Preserve status, headers and response body (streamed where necessary), including error bodies. Do not silently turn a response into None, a Boolean, or a generic exception in the universal I/O contract.
+- Keep connection ownership, request signing, endpoint/region discovery, response completion, and transport handling centralized. A response with an outstanding body holds the connection until consumed or safely abandoned. Preserve connection reuse and existing diagnostics; do not eagerly buffer bodies merely to return a convenient result.
+- Distinguish a valid response from a failure to establish or complete the exchange. In particular, a lost response after a mutation was sent may mean an unknown commit outcome. If the body of a returned response later fails while streaming, preserve the known status/headers and distinguish incomplete body delivery. Do not claim the operation failed without mutation merely because the client failed to receive a response.
+- The outer request function may handle bounded region redirects and safe transport recovery, while the inner function performs the signed exchange on the connection. Exact responsibilities may be adjusted together. A retry must be justified by replayability and observable semantics, not merely the HTTP verb or a generic exception class. A repeated conditional request can return a different result after a first attempt committed; even an otherwise idempotent write may lose information about its original outcome. Keep any legacy retry behavior that cannot be changed compatibly behind its legacy path and document the distinction. New complete interfaces must not silently replay an ambiguous mutation.
+- Use existing logging/counters to account for actual requests, bytes and connections, including internal retries and redirects. Do not retain an unbounded history of attempts.
+
+A minimal candidate is to continue returning the existing HTTPResponse (or a small lifecycle-aware wrapper if needed), with transport failures represented separately. This is a design direction, not a prescribed new type or tuple signature. Do not create a second full response representation unless there is a concrete need.
+
+### Private operation functions
+
+The underscore-prefixed operation functions construct the operation-specific HTTP request (method, headers, query, content length, checksum/signing hints) and delegate to the universal I/O contract. They may share simple response-completion helpers, but should not each invent their own error handling, retry loops or connection lifecycle rules.
+
+Keep the universal mechanics in one place and the operation-specific code small. A conditional DELETE should be little more than constructing the correct headers and issuing DELETE. A conditional GET should not erase the distinction between 304 and 412 before the public caller can choose how to interpret it. Do not add extra HEAD/GET requests to compensate for a response that the private layer discarded.
+
+The private interfaces can be changed in concert with their callers. Audit all call sites, including list, copy, bulk delete, CLI and pool usage, before changing shared request behavior. Their public contracts are not exempt from compatibility just because this project is about single-key mutations.
+
+### Public application-facing functions
+
+There are two supported public styles:
+
+| Public style | Contract |
+| --- | --- |
+| Existing functions (put_object, put_object2, get_object, get_object2, head_object, delete_object, list_bucket, list_bucket2, etc.) | Preserve signatures, return values, exception behavior, streaming ownership and other observable behavior. Implement the old projections over the revised private contract. |
+| New numbered functions, where needed (put_object3 is an example) | Expose native HTTP/1.1/S3 semantics with the full meaningful response available: status, headers and body, including conditional rejections. Keep request and result semantics explicit and document resource costs. |
+
+For example, the same underlying PUT response with status 412 can be projected to the existing PreconditionFailed exception by put_object, to None by put_object2, and to a status-preserving result by a future put_object3. These are different public projections of one native exchange, not three implementations of PUT. The same principle applies to conditional reads, HEAD and DELETE. Numbered function names are examples, not a decision that every verb requires another version. The exact public return representation, parameter names, and whether non-predicate HTTP errors are returned or raised with a complete response remain to be designed.
+
+Preserve the existing public APIs rather than replacing them. Do not require applications to migrate to the new numbered functions. If a legacy behavior is unsafe or cannot be preserved while fixing a defect, identify it and seek a deliberate compatibility decision rather than silently changing it.
+
+### Composite functions
+
+Build composites on the complete native operation semantics, not on legacy projections that discard information. They may use the same private primitives as the new public functions; they need not call a public wrapper just to reuse the implementation. Keep each composite a short, inspectable sequence on the caller's existing connection or lease.
+
+A composite's result is its logical outcome plus any relevant native response information, not a fabricated HTTP response. For example, a replace-only operation can report that the key was absent based on HEAD without pretending a PUT occurred. An absence assertion is an observation. Keep retry policy explicit, bounded and compatible with streaming input. Do not conflate a precondition rejected by S3 with a transport failure or a locally rejected predicate.
+
+### Existing implementation and refactor boundary
+
+Source inspection confirms that _s3_request already returns an HTTPResponse after redirect/retry handling, and _s3_request_inner already performs the signed exchange and tracks the outstanding response. The main opportunity is to make the contract consistent and remove duplicated interpretation in the operation helpers, not to rewrite working HTTP/TLS mechanics for their own sake. The existing outer function retries several transport exceptions (including ValueError) without distinguishing ambiguous conditional mutation outcomes; review that behavior deliberately. Existing connection lifecycle code is sensitive to response completion and socket reuse, so avoid unrelated changes.
+
+This is a design-only proposal. No private signatures, public signatures, retry policy, or response wrapper implementation have yet been selected or changed.
+
+## 6. Delivery plan
 
 Let L be the set of directly exposed s3lib semantics, S the documented native S3 subset, and T the target semantic universe defined above. Today L is a proper subset of S, which is a proper subset of T.
 
 ### Milestone 1: native parity (L = S)
+
+First establish the universal private I/O contract and adapt existing public functions without breaking compatibility. Then expose the missing native request and result semantics through the smallest appropriate public surface, using numbered functions where the richer contract differs from existing behavior. This can be delivered in small inspectable commits; it does not require completing composites first.
 
 Expose the two missing single-key conditional delete forms: present and matching ETag. Achieve result parity as well as request parity: retain meaningful native status, error and response-header distinctions without forcing callers to issue another request. Preserve the unconditional delete behavior. Pass the condition through the signed request, with wildcard and literal ETag encoding distinguished. No preliminary observation or emulation is needed. Audit response/status behavior and consistency with the existing PUT interfaces before choosing signatures. Check native conditional bulk delete, copy and multipart support separately rather than silently expanding the scope of this single-key table.
 
@@ -239,7 +333,7 @@ Expose the two missing single-key conditional delete forms: present and matching
 
 Add only the smallest composable basis necessary to cover the remaining semantics. Every composite must preserve its specified state transition and observable result within the state model. Do not manufacture HTTP statuses for local decisions: a composite result can be a logical outcome plus the relevant underlying response(s), with bounded storage. It may incur additional requests; callers must knowingly select that cost. Do not claim a single atomic S3 request where there is a client-side algorithm. A successful conditional commit can nevertheless be atomic at the logical-key level.
 
-## 6. Candidate composite construction (not a public API proposal)
+## 7. Candidate composite construction (not a public API proposal)
 
 A general approach is optimistic concurrency control:
 
@@ -252,7 +346,7 @@ This construction is a candidate demonstration of coverage by inspection, not ye
 
 For an absent-only delete, the semantics reduce to an assertion of absence with no state change, not a demand to create a version-history delete marker. This is race-safe as a logical-key no-op but is not a promise that the key remains absent after the call returns. Likewise a no-op set when the desired state is already observed can linearize at the observation. Whether to expose a separate ensure-value operation (avoid unnecessary transfer/writes) is open; if it compares fingerprints, use the native S3 ETag model and a caller-supplied or otherwise already available compatible ETag. Do not add a stronger fingerprint scheme or fetch object bodies merely to strengthen equality.
 
-## 7. Resource cost contracts
+## 8. Resource cost contracts
 
 Semantic equivalence does not imply resource equivalence. For each public operation (primitive or composite), publish the following as part of its API contract, not just as a benchmark:
 
@@ -338,7 +432,7 @@ The existing code is not yet proven to meet every target. In particular, the cur
 
 For each implemented operation, add the resource contract to its public documentation. Establish buffer bounds, compute passes, request sequences and stream ownership by inspection. Use the existing connection log and statistics to spot-check actual requests, bytes and connection reuse, rather than building a new measurement framework. Multipart operations, redirects, authentication, reconnects and transport retries require separate request and transit accounting; they are not included in the single-PUT table.
 
-## 8. Acceptance and verification
+## 9. Acceptance and verification
 
 The immediate goal is simple, inspectable code. Use ordinary code review and a small number of representative checks with existing tools. Formal verification and exhaustive test infrastructure are deferred, not requirements for merging the design or implementing the first milestone.
 
@@ -347,7 +441,7 @@ The immediate goal is simple, inspectable code. Use ordinary code review and a s
 - Every public operation has a defined effect, condition, result (including distinguishable rejection paths) and resource cost contract (memory, compute, requests, directional transit and connection lifetime).
 - Native operations directly use the native request; composites are short, explicit sequences of existing primitives. Verify that every mutation based on an observation is guarded by the appropriate atomic service-side condition.
 - Follow each control path, including rejection and exceptions: no hidden whole-object buffers, unbounded accumulation, unsafe retries or leaked response/lease. Complete or safely close each response before reusing its connection.
-- Preserve existing behavior and use existing tests for ordinary regression coverage. Add focused tests for new conditional delete headers and success/rejection behavior, plus a representative conflicting update when implementing composites. Do not require an exhaustive test suite for every Cartesian-product row or a new concurrency test harness.
+- Preserve existing public signatures, return shapes, exception behavior and stream ownership. Use existing tests for ordinary regression coverage; review private call sites affected by the refactor, not just PUT and DELETE. Verify that the complete native result is available without an extra request and that the legacy adapters project it as before. Add focused tests for new conditional delete headers and success/rejection behavior, plus a representative conflicting update when implementing composites. Do not require an exhaustive test suite for every Cartesian-product row or a new concurrency test harness.
 
 ### Spot-check with existing connection diagnostics
 
@@ -363,12 +457,12 @@ Use the existing connection log described by the maintainer: correlate requests 
 
 Use the existing logs to explain deviations (redirect, retry, server close, etc.), not to impose a universal handshake count under failure. These are illustrative checks, not a requirement to implement all composites before native parity. No new diagnostics have been implemented or run as part of this design-only change. The exact request-ID/connection-ID log format should be confirmed when running the checks; current master source inspection confirms socket identity, debug logs and connection counters, not the full structured log schema.
 
-## 9. Open design questions and deferred work
+## 10. Open design questions and deferred work
 
 - Select a minimal API basis covering the agreed predicate universe, including the distinction between present-and-different and absent-or-different.
-- Select the public result representation and compatibility adapters for the state/result model (applied, no-op, missing, mismatch, other condition false, conflict, unknown outcome), retry ownership and whether the caller can supply a replayable streaming transformation. A callback may run more than once; external side effects cannot be made atomic with S3 by this algorithm.
+- Select the smallest universal private response contract and the exact new numbered public signatures. Decide which existing helpers can be consolidated. Select the public result representation and compatibility adapters for the state/result model (applied, no-op, missing, mismatch, other condition false, conflict, unknown outcome), retry ownership and whether the caller can supply a replayable streaming transformation. A callback may run more than once; external side effects cannot be made atomic with S3 by this algorithm.
 - Decide how to express desired-state reconciliation (skip writes when the desired ETag is already observed) and how the caller supplies a compatible desired ETag when needed. Use native ETag equality; stronger fingerprinting, metadata equality and revision identity are explicitly outside this design.
-- Spot-check AWS behavior relevant to each implementation milestone (including absence, permissions and conflict responses). Version-history semantics remain out of scope. Do not generalize to S3-compatible providers without checking their guarantees.
+- Spot-check AWS behavior relevant to each implementation milestone (including absence, permissions, conflict responses and headers/error bodies on rejected conditional requests). Version-history semantics remain out of scope. Do not generalize to S3-compatible providers without checking their guarantees.
 - Keep prefix/multi-key rectification separate. It must preserve bounded memory; a candidate is a streaming merge of sorted desired keys and a sorted listing. A sequence of single-key commits is not an atomic multi-key transaction.
 
-No implementation or public API naming is approved by this draft.
+The architectural direction and compatibility policy are agreed; exact implementation, new public signatures and retry policy remain open.
