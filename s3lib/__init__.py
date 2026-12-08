@@ -24,8 +24,9 @@ from xml.etree.ElementTree import Element, SubElement, tostring
 from xml.etree.ElementTree import fromstring as parse
 
 from .pool import ConnectionLease, ConnectionPool  # noqa: F401
-from .sigv4 import HTTP_METHOD, get_timestamp, hash_payload, sign_request_v4
+from .sigv4 import HTTP_METHOD, get_timestamp, hash_str_payload, sign_request_v4
 from .utils import batchify, raise_http_resp_error
+from .types import CONTENT, SeekTell, HasFileno
 
 # Configure module-level logger
 logger = getLogger(__name__)
@@ -494,7 +495,7 @@ class Connection:
         self,
         bucket: str,
         key: str,
-        data,
+        data: CONTENT,
         headers: dict[str, str] | None = None,
         sha256_hint: bytes | None = None,
         checksum_algorithm: str | None = None,
@@ -562,7 +563,7 @@ class Connection:
         self,
         bucket: str,
         key: str,
-        data,
+        data: CONTENT,
         sha256_hint: bytes | None = None,
         checksum_algorithm: str | None = None,
         if_none_match: bool = False,
@@ -801,7 +802,7 @@ class Connection:
         self,
         bucket: str,
         key: str,
-        data,
+        data: CONTENT,
         sha256_hint: bytes | None = None,
         checksum_algorithm: str | None = None,
         if_none_match: bool = False,
@@ -867,27 +868,26 @@ class Connection:
         # Determine content-length
         if isinstance(data, (str, bytes)):
             content_length = len(data)
-        elif hasattr(data, "seek") and hasattr(data, "tell"):
+        elif isinstance(data, SeekTell):
             # Seekable stream (e.g. BytesIO, open file) — measure without reading
             pos = data.tell()
             data.seek(0, 2)  # seek to end
             content_length = data.tell() - pos
             data.seek(pos)  # seek back to original position
-        elif hasattr(data, "fileno"):
+        elif isinstance(data, HasFileno):
             try:
-                fileno = data.fileno()
-                filestat = fstat(fileno)
-                if S_ISREG(filestat.st_mode):
-                    content_length = filestat[ST_SIZE]
-                else:
-                    # Special file (e.g. stdin/pipe) — read into buffer to get length.
-                    # TODO we are reading the ENTIRE STREAM we should not do that.
-                    #      If we have to have a content length, we can stream into a
-                    #      temp file and use that for buffering/checksumming.
-                    data = data.read()
-                    content_length = len(data)
+                filestat = fstat(data.fileno())
+                is_regular_file = S_ISREG(filestat.st_mode)
             except OSError:
-                # fileno() exists but raised (e.g. non-blocking pipe) — read into buffer
+                # fileno() exists but raised (e.g. non-blocking pipe)
+                is_regular_file = False
+            if is_regular_file:
+                content_length = filestat[ST_SIZE]
+            else:
+                # Special file (e.g. stdin/pipe) — read into buffer to get length.
+                # TODO we are reading the ENTIRE STREAM we should not do that.
+                #      If we have to have a content length, we can stream into a
+                #      temp file and use that for buffering/checksumming.
                 data = data.read()
                 content_length = len(data)
         else:
@@ -923,7 +923,7 @@ class Connection:
         key,
         args,
         headers,
-        content,
+        content: CONTENT,
         sha256_hint=None,
         md5_hint=None,
     ):
@@ -1028,7 +1028,7 @@ class Connection:
         key,
         args,
         headers,
-        content,
+        content: CONTENT,
         sha256_hint=None,
         md5_hint=None,
     ):
@@ -1095,7 +1095,7 @@ class Connection:
             payload_hash = sha256_hint.hex()
         elif isinstance(content, (str, bytes)):
             # Calculate hash (returns hex-encoded string)
-            payload_hash = hash_payload(content)
+            payload_hash = hash_str_payload(content)
         else:
             # For file-like objects, we can't hash without reading the entire content
             # S3 allows UNSIGNED-PAYLOAD for this case
@@ -1172,7 +1172,7 @@ class Connection:
             # Log content info
             content_info = "empty"
             if content:
-                if hasattr(content, "fileno"):
+                if isinstance(content, HasFileno):
                     try:
                         filestat = fstat(content.fileno())
                         content_info = f"file ({filestat.st_size} bytes)"
@@ -1193,7 +1193,7 @@ class Connection:
             logger.debug("Request headers: %s", dict(headers))
 
             # Log file position before request if it's a file
-            if hasattr(content, "tell"):
+            if isinstance(content, SeekTell):
                 try:
                     file_pos_before = content.tell()
                     file_id = id(content)  # Python object ID
@@ -1211,7 +1211,7 @@ class Connection:
             # is retrying with a file handle that was partially/fully consumed by a previous attempt.
             # Note: For non-seekable streams (pipes), caller should handle retries by providing
             # fresh file handles (e.g., farmfs's retryFdIo2 calls getSrcHandle() for each retry).
-            if hasattr(content, "seek") and hasattr(content, "tell"):
+            if isinstance(content, SeekTell):
                 try:
                     current_pos = content.tell()
                     if current_pos != 0:
@@ -1231,7 +1231,7 @@ class Connection:
             if (
                 logger.isEnabledFor(DEBUG)
                 and file_pos_before is not None
-                and hasattr(content, "tell")
+                and isinstance(content, SeekTell)
             ):
                 try:
                     file_pos_after = content.tell()

@@ -275,9 +275,9 @@ def sign_request_v4(
     return authorization_header
 
 
-def hash_payload(payload: bytes | str) -> str:
+def hash_str_payload(payload: bytes | str) -> str:
     """
-    Calculate the SHA256 hash of a payload.
+    Calculate the SHA256 hash of a string based payload.
 
     Args:
         payload: The request payload (bytes or str)
