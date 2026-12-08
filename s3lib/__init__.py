@@ -670,7 +670,7 @@ class Connection:
         max_keys: int | None = None,
     ) -> str:
         """List bucket using ListObjectsV2 API."""
-        args = {}
+        args: dict[str, str | None] = {}
         # v2 API requires list-type=2
         args["list-type"] = "2"
 
@@ -921,7 +921,7 @@ class Connection:
         method: HTTP_METHOD,
         bucket: str | None,
         key: str | None,
-        args,
+        args: dict[str, str | None],
         headers,
         content: CONTENT,
         sha256_hint: bytes | None = None,
@@ -1026,7 +1026,7 @@ class Connection:
         method: HTTP_METHOD,
         bucket: str | None,
         key: str | None,
-        args,
+        args: dict[str, str | None],
         headers,
         content: CONTENT,
         sha256_hint: bytes | None = None,
