@@ -24,7 +24,7 @@ from xml.etree.ElementTree import Element, SubElement, tostring
 from xml.etree.ElementTree import fromstring as parse
 
 from .pool import ConnectionLease, ConnectionPool  # noqa: F401
-from .sigv4 import get_timestamp, hash_payload, sign_request_v4
+from .sigv4 import HTTP_METHOD, get_timestamp, hash_payload, sign_request_v4
 from .utils import batchify, raise_http_resp_error
 
 # Configure module-level logger
@@ -918,7 +918,7 @@ class Connection:
 
     def _s3_request(
         self,
-        method,
+        method: HTTP_METHOD,
         bucket,
         key,
         args,
@@ -1023,7 +1023,7 @@ class Connection:
 
     def _s3_request_inner(
         self,
-        method,
+        method: HTTP_METHOD,
         bucket,
         key,
         args,

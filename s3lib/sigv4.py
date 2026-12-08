@@ -21,9 +21,15 @@ from hashlib import sha256
 from hmac import new as hmac_new
 from urllib.parse import quote
 
+from .types import HTTP_METHOD
+
 
 def create_canonical_request(
-    method: str, uri: str, query_string: str, headers: dict[str, str], payload_hash: str
+    method: HTTP_METHOD,
+    uri: str,
+    query_string: str,
+    headers: dict[str, str],
+    payload_hash: str,
 ) -> tuple[str, str]:
     """
     Create a canonical request string for AWS Signature Version 4.
@@ -206,7 +212,7 @@ def calculate_signature(signing_key: bytes, string_to_sign: str) -> str:
 
 
 def sign_request_v4(
-    method: str,
+    method: HTTP_METHOD,
     uri: str,
     query_string: str,
     headers: dict[str, str],
