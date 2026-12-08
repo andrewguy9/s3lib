@@ -919,8 +919,8 @@ class Connection:
     def _s3_request(
         self,
         method: HTTP_METHOD,
-        bucket,
-        key,
+        bucket: str | None,
+        key: str | None,
         args,
         headers,
         content: CONTENT,
@@ -1024,8 +1024,8 @@ class Connection:
     def _s3_request_inner(
         self,
         method: HTTP_METHOD,
-        bucket,
-        key,
+        bucket: str | None,
+        key: str | None,
         args,
         headers,
         content: CONTENT,
