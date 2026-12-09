@@ -118,10 +118,10 @@ Options:
 
 ### s3put - Upload objects
 
-Upload a file. It is streamed from disk; memory use does not depend on its size:
+Upload a file. It is streamed from disk; memory use does not depend on its size. On success the new object's ETag is printed, unquoted, ready for a later `--if-match`:
 
 ```bash
-s3put mybucket remote-file.txt local-file.txt
+etag=$(s3put mybucket remote-file.txt local-file.txt)
 ```
 
 Upload from stdin. The stream is spooled to a temp file so it can be measured, hashed and retried:
@@ -134,16 +134,18 @@ Say what the bytes are. Nothing is guessed unless you ask:
 
 ```bash
 s3put --content-type audio/mpeg mybucket song.mp3 song.mp3
-s3put --charset utf-8 mybucket notes.txt notes.txt        # stored as text/plain; charset=utf-8
+s3put --charset utf-8 mybucket notes.txt notes.txt           # stored as text/plain; charset=utf-8
 s3put --guess-content-type mybucket report.json report.json  # from the key's extension
 ```
 
-Conditional uploads:
+Conditional uploads exit 3, and write nothing, when the condition does not hold:
 
 ```bash
-s3put --create-only mybucket config.json config.json       # exit 1 if it already exists
-s3put --if-match "$etag" mybucket config.json config.json  # exit 1 if it changed since you read it
+s3put --create-only mybucket lock lock               # 3 if it already exists
+s3put --if-match "$etag" mybucket config.json new.json  # 3 if it changed since you read it
 ```
+
+`--json` prints one object instead of the ETag: `bucket`, `key`, `etag`, `version_id`, `checksum` (the SHA-256 S3 confirmed, or `null` for a file upload) and `content_type`.
 
 Options:
 
@@ -153,9 +155,11 @@ Options:
 - `--content-type TYPE` - Content-Type to store with the object
 - `--guess-content-type` - Infer the Content-Type from the key's extension
 - `--charset CHARSET` - Record the text encoding of the bytes being sent
-- `--header KEY:VALUE` - Add custom HTTP headers (repeatable)
 - `--create-only` / `--if-match ETAG` - Conditional upload; quotes on the ETag are optional
+- `--json` - Structured output
 - `--http` - Use HTTP instead of HTTPS
+
+Exit status: 0 stored, 3 a condition stopped the upload, 1 any other failure.
 
 ### s3head - Get object metadata
 

@@ -1,5 +1,6 @@
-"""s3put: streams files, spools stdin, and sets Content-Type only when told to."""
+"""s3put: streams files, spools stdin, prints the ETag, exits 3 on a failed condition."""
 
+import json
 import os
 from binascii import b2a_base64
 from hashlib import sha256
@@ -9,7 +10,6 @@ import pytest
 
 import s3lib.ui
 from s3lib import Connection
-from s3lib.errors import AccessDenied
 
 RAW = b"payload bytes\r\n" * 50
 
@@ -23,21 +23,21 @@ class _Capture:
     """Stands in for Connection._s3_request on a PUT: records the request and
     answers 200 (or the given status)."""
 
-    def __init__(self, status=200, body=b""):
+    def __init__(self, status=200, body=b"", resp_headers=None):
         self.status, self.body = status, body
+        self.resp_headers = resp_headers or [("ETag", '"e1"'), ("x-amz-request-id", "RID")]
         self.headers: dict[str, str] = {}
         self.sent = b""
 
     def __call__(self, method, bucket, key, args, headers, content, **kw):
         self.method, self.bucket, self.key = method, bucket, key
         self.headers = dict(headers)
-        self.sha256_hint = kw.get("sha256_hint")
         self.sent = content if isinstance(content, bytes) else content.read()
         resp = mock.Mock()
         resp.status = self.status
         resp.reason = {200: "OK", 412: "Precondition Failed", 403: "Forbidden"}[self.status]
         resp.read.return_value = self.body
-        resp.getheaders.return_value = [("ETag", '"e1"'), ("x-amz-request-id", "RID")]
+        resp.getheaders.return_value = self.resp_headers
         return resp
 
 
@@ -46,19 +46,22 @@ def _patched(cap):
     return mock.patch.object(Connection, "_s3_request", lambda self, *a, **kw: cap(*a, **kw))
 
 
-def test_s3put_file_is_streamed_with_its_length_and_output_is_unchanged(creds, tmp_path, capsys):
-    path = tmp_path / "f.bin"
-    path.write_bytes(RAW)
+def _file(tmp_path, data=b"x"):
+    path = tmp_path / "f"
+    path.write_bytes(data)
+    return str(path)
+
+
+def test_s3put_file_is_streamed_and_the_etag_is_printed(creds, tmp_path, capsys):
+    path = _file(tmp_path, RAW)
     cap = _Capture()
     with _patched(cap):
-        s3lib.ui.put_main(["bucket", "key", str(path)])
+        s3lib.ui.put_main(["bucket", "key", path])
     assert (cap.method, cap.bucket, cap.key) == ("PUT", "bucket", "key")
     assert cap.sent == RAW
     assert cap.headers["content-length"] == str(len(RAW))
     assert "Content-Type" not in cap.headers  # nothing guessed
-    out, err = capsys.readouterr()
-    assert out.splitlines() == ["HTTP Code:  200", 'ETag: "e1"', "x-amz-request-id: RID"]
-    assert err == ""
+    assert capsys.readouterr() == ("e1\n", "")
 
 
 def test_s3put_stdin_pipe_is_spooled_not_slurped(creds, monkeypatch):
@@ -79,79 +82,84 @@ def test_s3put_stdin_pipe_is_spooled_not_slurped(creds, monkeypatch):
     assert cap.headers["x-amz-checksum-sha256"] == expected
 
 
-def test_s3put_content_type_flag_sets_the_header(creds, tmp_path):
-    path = tmp_path / "f"
-    path.write_bytes(b"x")
+def test_s3put_json_output(creds, tmp_path, capsys):
+    path = _file(tmp_path)
+    resp_headers = [("ETag", '"e1"'), ("x-amz-version-id", "v7"), ("x-amz-checksum-sha256", "abc=")]
+    with _patched(_Capture(resp_headers=resp_headers)):
+        s3lib.ui.put_main(["--json", "--content-type", "text/csv", "bucket", "key", path])
+    out, err = capsys.readouterr()
+    assert json.loads(out) == {
+        "bucket": "bucket", "key": "key", "etag": "e1", "version_id": "v7",
+        "checksum": "abc=", "content_type": "text/csv",
+    }
+    assert err == ""
+
+
+def test_s3put_content_type_sources(creds, tmp_path):
+    path = _file(tmp_path)
     cap = _Capture()
     with _patched(cap):
-        s3lib.ui.put_main(["--content-type", "audio/mpeg", "bucket", "key", str(path)])
+        s3lib.ui.put_main(["--content-type", "audio/mpeg", "bucket", "key", path])
     assert cap.headers["Content-Type"] == "audio/mpeg"
-
-
-def test_s3put_guess_content_type_uses_the_key_extension(creds, tmp_path):
-    path = tmp_path / "f"
-    path.write_bytes(b"x")
     cap = _Capture()
     with _patched(cap):
-        s3lib.ui.put_main(["--guess-content-type", "bucket", "report.json", str(path)])
+        s3lib.ui.put_main(["--guess-content-type", "bucket", "report.json", path])
     assert cap.headers["Content-Type"] == "application/json"
     cap = _Capture()
     with _patched(cap):
-        s3lib.ui.put_main(["--guess-content-type", "bucket", "noext", str(path)])
+        s3lib.ui.put_main(["--guess-content-type", "bucket", "noext", path])
     assert "Content-Type" not in cap.headers
+    with pytest.raises(ValueError, match="cannot be combined"):
+        s3lib.ui.put_main(["--guess-content-type", "--content-type", "text/plain", "bucket", "key", path])
 
 
 def test_s3put_charset_records_the_text_encoding(creds, tmp_path):
-    path = tmp_path / "f.txt"
-    path.write_bytes("caf\u00e9".encode("utf-8"))
+    path = _file(tmp_path, "caf\u00e9".encode("utf-8"))
     cap = _Capture()
     with _patched(cap):
-        s3lib.ui.put_main(["--charset", "utf-8", "bucket", "key", str(path)])
+        s3lib.ui.put_main(["--charset", "utf-8", "bucket", "key", path])
     assert cap.headers["Content-Type"] == "text/plain; charset=utf-8"
 
 
-def test_s3put_header_content_type_still_works_and_conflicts_are_refused(creds, tmp_path):
-    path = tmp_path / "f"
-    path.write_bytes(b"x")
+def test_s3put_conditions_are_sent(creds, tmp_path):
+    path = _file(tmp_path)
     cap = _Capture()
     with _patched(cap):
-        s3lib.ui.put_main(["--header", "Content-Type:text/csv", "bucket", "key", str(path)])
-    assert cap.headers["Content-Type"] == "text/csv"
-    with pytest.raises(ValueError, match="disagrees"):
-        s3lib.ui.put_main(
-            ["--header", "Content-Type:text/csv", "--content-type", "text/plain", "bucket", "key", str(path)]
-        )
-    with pytest.raises(ValueError, match="cannot be combined"):
-        s3lib.ui.put_main(["--header", "Content-Type:text/csv", "--guess-content-type", "bucket", "key", str(path)])
-
-
-def test_s3put_conditions_are_sent_and_412_exits_1(creds, tmp_path, capsys):
-    path = tmp_path / "f"
-    path.write_bytes(b"x")
-    cap = _Capture()
-    with _patched(cap):
-        s3lib.ui.put_main(["--create-only", "--if-match", '"abc"', "bucket", "key", str(path)])
+        s3lib.ui.put_main(["--create-only", "--if-match", '"abc"', "bucket", "key", path])
     assert (cap.headers["If-None-Match"], cap.headers["If-Match"]) == ("*", '"abc"')
-    body = (b"<Error><Code>PreconditionFailed</Code><Message>At least one of the pre-conditions you "
-            b"specified did not hold</Message><Condition>If-None-Match</Condition></Error>")
-    with _patched(_Capture(412, body)), pytest.raises(SystemExit) as e:
-        s3lib.ui.put_main(["--create-only", "bucket", "key", str(path)])
-    assert e.value.code == 1
-    assert capsys.readouterr().err.startswith("412 Precondition Failed - Precondition failed")
+
+
+@pytest.mark.parametrize("flags, reason", [
+    (["--create-only"], "object already exists"),
+    (["--if-match", "abc"], "object has changed"),
+])
+def test_s3put_failed_condition_exits_3_and_prints_nothing_on_stdout(creds, tmp_path, capsys, flags, reason):
+    path = _file(tmp_path)
+    with _patched(_Capture(412, b"<Error><Code>PreconditionFailed</Code></Error>")), pytest.raises(SystemExit) as e:
+        s3lib.ui.put_main(flags + ["bucket", "key", path])
+    assert e.value.code == 3
+    out, err = capsys.readouterr()
+    assert out == "" and err == f"Not stored: {reason}\n"
 
 
 def test_s3put_s3_error_prints_one_line_and_exits_1(creds, tmp_path, capsys):
-    path = tmp_path / "f"
-    path.write_bytes(b"x")
+    path = _file(tmp_path)
     body = b"<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>"
     with _patched(_Capture(403, body)), pytest.raises(SystemExit) as e:
-        s3lib.ui.put_main(["bucket", "key", str(path)])
+        s3lib.ui.put_main(["bucket", "key", path])
     assert e.value.code == 1
-    err = capsys.readouterr().err
+    out, err = capsys.readouterr()
+    assert out == ""
     assert err.count("\n") == 1 and "403 Forbidden AccessDenied: Access Denied" in err
-    assert AccessDenied  # the class the library raised for this
 
 
 def test_s3put_directory_still_raises_ioerror(creds, tmp_path):
     with pytest.raises(IOError):
         s3lib.ui.put_main(["bucket", "key", str(tmp_path)])
+
+
+def test_s3put_dropped_flags_are_rejected(creds, tmp_path):
+    path = _file(tmp_path)
+    for flag in (["--header", "A:b"], ["--no-checksum"]):
+        with pytest.raises(SystemExit):
+            s3lib.ui.put_main(flag + ["bucket", "key", path])

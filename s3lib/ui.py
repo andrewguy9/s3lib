@@ -16,7 +16,6 @@ from . import (
     LIST_BUCKET_KEY,
     ChecksumMismatch,
     Connection,
-    PreconditionFailed,
     S3Error,
     TruncatedBody,
     guess_content_type,
@@ -281,11 +280,17 @@ def head_main(argv=None) -> None:
                     print(f"{header}: {value}")
 
 
+# Exit statuses shared by the commands. 1 is any failure; 3 says a condition
+# the caller asked for stopped the transfer, so scripts can tell a lost race
+# from an error without parsing stderr.
+EXIT_FAILURE = 1
+EXIT_CONDITION = 3
+
 PUT_USAGE = """
 s3put -- Program puts an object into s3.
 
 Usage:
-    s3put [options] [--header=<header>]... <bucket> <object> [<file>]
+    s3put [options] <bucket> <object> [<file>]
 
 Options:
     --host=<host>           Name of host.
@@ -295,13 +300,18 @@ Options:
     --guess-content-type    Infer the Content-Type from <object>'s extension.
     --charset=<charset>     Record the text encoding of the bytes being sent,
                             e.g. utf-8. Stored as the charset of the Content-Type.
-    --header=<header>       Extra header as key:value (repeatable).
-    --no-checksum           Accepted for compatibility; has no effect. The body
-                            is always sent with a SHA-256 checksum unless it is
-                            a regular file, which S3 checks by Content-MD5.
-    --create-only           Only upload if object doesn't exist (exit 1 if it does)
-    --if-match=<etag>       Only upload if current ETag matches (optimistic locking)
+    --create-only           Only upload if the object doesn't exist.
+    --if-match=<etag>       Only upload if the object's ETag still matches.
+    --json                  Print the result as one JSON object instead of the ETag.
     --http                  Use HTTP instead of HTTPS (useful in VPCs).
+
+On success the new object's ETag is printed on stdout, without quotes, ready
+for a later --if-match. With --json the line is instead an object with bucket,
+key, etag, version_id, checksum (SHA-256, base64, or null for a file upload)
+and content_type.
+
+Exit status: 0 stored; 3 the object exists (--create-only) or has changed
+(--if-match) and nothing was written; 1 any other failure.
 
 <file> is streamed from disk. Without <file> the body is read from stdin and
 spooled to a temp file so it can be measured, hashed and retried; memory use
@@ -319,6 +329,11 @@ def get_input_fd(path: PathLike | None) -> BinaryIO:
         return open(path, "rb")
 
 
+def _etag_arg(value: str | None) -> str | None:
+    """ETags from the command line may or may not carry their quotes."""
+    return (value or "").strip('"') or None
+
+
 def put_main(argv=None) -> None:
     args = docopt(PUT_USAGE, argv)
     (access_id, secret_key) = load_creds(args.get("--creds"))
@@ -327,30 +342,11 @@ def put_main(argv=None) -> None:
     key: str = args["<object>"]
     file_path = args.get("<file>")
 
-    headers: dict[str, str] = {}
-    for header in args.get("--header", []):
-        try:
-            (name, value) = header.split(":", 1)
-            headers[name] = value
-        except ValueError:
-            raise ValueError(f"Header '{header}' is not of form key:value")
-
-    # Content-Type has three sources; they must not disagree.
     content_type = args.get("--content-type")
-    header_ct = next((v for k, v in headers.items() if k.lower() == "content-type"), None)
-    if content_type and header_ct and content_type.strip() != header_ct.strip():
-        raise ValueError(
-            f"--content-type {content_type!r} disagrees with --header Content-Type {header_ct!r}"
-        )
     if args.get("--guess-content-type"):
-        if content_type or header_ct:
-            raise ValueError("--guess-content-type cannot be combined with an explicit Content-Type")
+        if content_type:
+            raise ValueError("--guess-content-type cannot be combined with --content-type")
         content_type = guess_content_type(key, b"")
-    if content_type and not header_ct:
-        headers["Content-Type"] = content_type
-
-    # ETags from the command line may or may not carry their quotes.
-    if_match = (args.get("--if-match") or "").strip('"') or None
 
     # A file is streamed from disk; stdin is handed to the library, which
     # spools it to a temp file so it can be measured, hashed and retried.
@@ -360,24 +356,34 @@ def put_main(argv=None) -> None:
         access_id, secret_key, args.get("--host"), args.get("--port"), use_ssl=use_ssl
     ) as s3, source as data:
         try:
-            (status, resp_headers) = s3.put_object(
+            result = s3.put_object2(
                 bucket,
                 key,
                 data,
-                headers,
                 if_none_match=bool(args.get("--create-only")),
-                if_match=if_match,
+                if_match=_etag_arg(args.get("--if-match")),
                 charset=args.get("--charset"),
+                content_type=content_type,
             )
-        except PreconditionFailed as e:
-            print(f"412 Precondition Failed - {e.what or e.message}", file=sys.stderr)
-            sys.exit(1)
         except S3Error as e:
             print(str(e).splitlines()[0], file=sys.stderr)
-            sys.exit(1)
-    print("HTTP Code: ", status)
-    for header, value in resp_headers:
-        print(f"{header}: {value}")
+            sys.exit(EXIT_FAILURE)
+
+    if result is None:
+        what = "object already exists" if args.get("--create-only") else "object has changed"
+        print(f"Not stored: {what}", file=sys.stderr)
+        sys.exit(EXIT_CONDITION)
+    if args.get("--json"):
+        print(dumps({
+            "bucket": bucket,
+            "key": key,
+            "etag": result["etag"],
+            "version_id": result["version_id"],
+            "checksum": result["checksum"],
+            "content_type": content_type,
+        }))
+    else:
+        print(result["etag"])
 
 
 RM_USAGE = """
