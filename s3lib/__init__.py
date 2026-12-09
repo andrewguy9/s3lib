@@ -952,12 +952,10 @@ class Connection:
         if if_none_match:
             headers["If-None-Match"] = f'"{if_none_match}"'
 
-        # Byte range header. A None start means "from the beginning", so it
-        # must become 0: an empty start ("bytes=-N") is an HTTP suffix range
-        # and would fetch the LAST N bytes instead.
+        # Byte range header
         if byte_range is not None:
             start, end = byte_range
-            start_str = "0" if start is None else str(start)
+            start_str = "" if start is None else str(start)
             end_str = "" if end is None else str(end)
             headers["Range"] = f"bytes={start_str}-{end_str}"
 
