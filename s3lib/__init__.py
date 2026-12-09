@@ -827,7 +827,7 @@ class Connection:
         if_none_match: bool = False,
         if_match: str | None = None,
         charset: str | None = None,
-    ):
+    ) -> tuple[int, list[tuple[str, str]]]:
         """
         Push object from local to bucket with optional integrity and conditional checks.
 
@@ -1203,7 +1203,7 @@ class Connection:
         content_type: str | ContentTyper | None = None,
         size: int | None = None,
         retries: int | None = None,
-    ) -> tuple[int, list]:
+    ) -> tuple[int, list[tuple[str, str]]]:
         """
         Execute a PUT request against S3, handling all header construction and
         checksum logic.
@@ -1256,7 +1256,7 @@ class Connection:
         content_type: str | ContentTyper | None,
         size: int | None,
         retries: int | None,
-    ) -> tuple[int, list]:
+    ) -> tuple[int, list[tuple[str, str]]]:
         """Middle of _s3_put_request: coerce text, measure or spool, then send."""
         inferred = False
         if callable(content_type):
@@ -1332,7 +1332,7 @@ class Connection:
         if_match: str | None,
         md5_hint: bytes | None,
         retries: int | None,
-    ) -> tuple[int, list]:
+    ) -> tuple[int, list[tuple[str, str]]]:
         """Second half of _s3_put_request: content is measured and in wire form."""
         # Determine which checksum algorithm to use.
         # Default to SHA256 for bytes — best effort, no error if not possible.
