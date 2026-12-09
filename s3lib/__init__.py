@@ -360,13 +360,18 @@ class Connection:
                       Example: 'abc123def456'
             if_none_match: ETag string (without quotes) - skip download if current ETag matches
                            Example: 'abc123def456'
-            byte_range: tuple of (start, end) byte positions (inclusive, 0-based).
-                        Use None to mean "from beginning" or "to end".
+            byte_range: (start, end), mapped directly onto the HTTP Range header
+                        with HTTP's own rules (RFC 9110 s14.1.2): positions are
+                        inclusive and 0-based, None at the end means "to the end
+                        of the object", and None at the START turns the tuple
+                        into a suffix range, where end is a LENGTH counted from
+                        the end. Do not pass (None, None); omit byte_range.
                         Examples:
-                          (0, None)    - entire object (same as no range)
-                          (0, 499)     - first 500 bytes
-                          (500, 999)   - bytes 500-999
-                          (500, None)  - from byte 500 to end of object
+                          (0, 499)     - bytes=0-499:   first 500 bytes
+                          (500, 999)   - bytes=500-999: bytes 500 through 999
+                          (500, None)  - bytes=500-:    byte 500 to the end
+                          (None, 500)  - bytes=-500:    the LAST 500 bytes
+                          (0, None)    - bytes=0-:      entire object, as a 206
 
         Returns:
             HTTPResponse object with status:
@@ -386,6 +391,10 @@ class Connection:
 
             # From byte 4096 to end
             response = conn.get_object(bucket, key, byte_range=(4096, None))
+            data = response.read()
+
+            # The last 1024 bytes (HTTP suffix range)
+            response = conn.get_object(bucket, key, byte_range=(None, 1024))
             data = response.read()
 
             # Only download if changed (caching)
@@ -498,8 +507,11 @@ class Connection:
                       matches, returns (None, headers) with the server's 412 response
             if_none_match: ETag (without quotes) — if the object is unchanged,
                            returns (None, headers) with the server's 304 response
-            byte_range: (start, end) byte positions, inclusive, 0-based. Either
-                        can be None for "from start" or "to end".
+            byte_range: (start, end), mapped directly onto the HTTP Range header
+                        with HTTP's own rules: positions are inclusive and
+                        0-based, (500, None) is byte 500 to the end, and
+                        (None, 500) is a suffix range, the LAST 500 bytes.
+                        Do not pass (None, None); omit byte_range instead.
             into: What to turn the body into. The default, None, returns an
                   S3ByteStream and never holds the object in memory. ``bytes``
                   reads the whole body and returns it. ``str`` reads the whole
@@ -571,10 +583,13 @@ class Connection:
                 with stream:
                     data = stream.read()
 
-            # Byte range fetch
+            # Byte range fetch: first 1024 bytes, then the last 1024
             stream, headers = conn.get_object2(bucket, key, byte_range=(0, 1023))
             with stream:
                 header_bytes = stream.read()
+            stream, headers = conn.get_object2(bucket, key, byte_range=(None, 1024))
+            with stream:
+                trailer_bytes = stream.read()
         """
         text_sink = isinstance(into, io.TextIOBase)
         if into not in (None, bytes, str) and not (
@@ -952,7 +967,8 @@ class Connection:
         if if_none_match:
             headers["If-None-Match"] = f'"{if_none_match}"'
 
-        # Byte range header
+        # Byte range header, with HTTP's omission rules: an empty end means
+        # "to the end", an empty start makes it a suffix range (last N bytes).
         if byte_range is not None:
             start, end = byte_range
             start_str = "" if start is None else str(start)

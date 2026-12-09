@@ -250,42 +250,31 @@ def _make_mock_s3_get_request(status, headers=None, body=b""):
 
 
 def test_get_object_byte_range_headers():
-    """Test that byte_range correctly sets the Range header in _s3_get_request."""
+    """byte_range maps onto the HTTP Range header with HTTP's own omission rules."""
+    from unittest import mock
+
     conn = Connection("someaccess", b"somesecret")
-
     cases = [
-        ((0, None), "bytes=0-"),
-        ((None, None), "bytes=-"),
-        ((0, 499), "bytes=0-499"),
+        ((0, 499), "bytes=0-499"),  # first 500 bytes
         ((500, 999), "bytes=500-999"),
-        ((500, None), "bytes=500-"),
+        ((500, None), "bytes=500-"),  # to the end
+        ((None, 500), "bytes=-500"),  # suffix range: the LAST 500 bytes
+        ((0, None), "bytes=0-"),
     ]
-
-    for byte_range, expected_range in cases:
+    for byte_range, expected in cases:
         captured = {}
 
-        def fake(
-            bucket,
-            key,
-            if_match=None,
-            if_none_match=None,
-            byte_range=None,
-            extra_headers=None,
-        ):
-            from unittest import mock
+        def fake_request(method, bucket, key, args, headers, content, **kw):
+            captured["headers"] = dict(headers)
+            resp = mock.Mock()
+            resp.status = 206
+            resp.getheaders.return_value = []
+            resp.read.return_value = b""
+            return resp
 
-            captured["byte_range"] = byte_range
-            mock_resp = mock.Mock()
-            mock_resp.status = 206
-            mock_resp.getheaders.return_value = []
-            mock_resp.read.return_value = b""
-            return (mock_resp, {})
-
-        conn._s3_get_request = fake
+        conn._s3_request = fake_request
         conn.get_object("bucket", "key", byte_range=byte_range)
-        assert captured["byte_range"] == byte_range, (
-            f"expected byte_range={byte_range!r} to be passed through"
-        )
+        assert captured["headers"]["Range"] == expected, byte_range
 
 
 def test_s3_get_request_rejects_200_for_range():

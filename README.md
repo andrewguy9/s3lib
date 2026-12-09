@@ -352,7 +352,17 @@ with Connection(access_id, secret) as s3:
 
 ### Byte Range Fetching
 
-Request only a portion of an object using `byte_range=(start, end)`. Both positions are inclusive, 0-based byte offsets. Either can be `None`:
+Request only a portion of an object using `byte_range=(start, end)`. The tuple maps directly onto the HTTP `Range` header and follows HTTP's rules ([RFC 9110 §14.1.2](https://www.rfc-editor.org/rfc/rfc9110#section-14.1.2)): positions are inclusive, 0-based byte offsets; `None` at the end means "to the end of the object"; `None` at the start makes it a *suffix range*, where the second number is a length counted from the end.
+
+| `byte_range` | Header sent | Fetches |
+|---|---|---|
+| `(0, 499)` | `bytes=0-499` | the first 500 bytes |
+| `(500, 999)` | `bytes=500-999` | bytes 500 through 999 |
+| `(500, None)` | `bytes=500-` | byte 500 to the end |
+| `(None, 500)` | `bytes=-500` | the **last** 500 bytes |
+| `(0, None)` | `bytes=0-` | the whole object, as a 206 |
+
+`(None, None)` is not a valid HTTP range; omit `byte_range` instead. Range responses carry no checksum, so they are not verified.
 
 ```python
 with Connection(access_id, secret) as s3:
@@ -365,6 +375,11 @@ with Connection(access_id, secret) as s3:
     stream, headers = s3.get_object2("mybucket", "file.bin", byte_range=(4096, None))
     with stream:
         tail = stream.read()
+
+    # The last 1024 bytes
+    stream, headers = s3.get_object2("mybucket", "file.bin", byte_range=(None, 1024))
+    with stream:
+        trailer = stream.read()
 ```
 
 ### Uploading Objects
