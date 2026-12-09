@@ -2,6 +2,7 @@ import codecs
 import io
 import mimetypes
 import ssl
+import zlib
 from binascii import b2a_base64
 from collections.abc import Generator, Iterable
 from hashlib import md5, sha1, sha256
@@ -69,6 +70,22 @@ class ConnectionLifecycleError(Exception):
     """Raised when attempting to reuse a connection with an unconsumed response."""
 
 
+class ChecksumMismatch(ValueError):
+    """The bytes received for an object do not match the checksum S3 holds for it.
+
+    Raised by get_object2 at the end of the body: before any value is returned
+    for into=bytes/str/Path/writable, and from the final read() of a stream.
+    """
+
+    def __init__(self, algorithm: str, expected: str, actual: str):
+        self.algorithm = algorithm
+        self.expected = expected
+        self.actual = actual
+        super().__init__(
+            f"{algorithm} checksum mismatch: S3 holds {expected}, received {actual}"
+        )
+
+
 class PreconditionFailed(Exception):
     """Raised when a conditional request fails (HTTP 412 Precondition Failed).
 
@@ -96,6 +113,10 @@ class S3ByteStream:
     An optional on_close callback fires in __exit__ after cleanup, allowing
     callers to track stream lifetime and enforce handle discipline.
 
+    With a verifier, every chunk is hashed as it is read and the read() that
+    returns b"" raises ChecksumMismatch if the body does not match the
+    checksum S3 sent. A stream that is not read to the end is not verified.
+
     Usage:
         stream, headers = conn.get_object2(bucket, key)
         if stream is not None:
@@ -104,10 +125,16 @@ class S3ByteStream:
                     process(chunk)
     """
 
-    def __init__(self, response: HTTPResponse, on_close=None):
+    def __init__(
+        self,
+        response: HTTPResponse,
+        on_close=None,
+        verifier: "_Verifier | None" = None,
+    ):
         self._response = response
         self._exhausted = False
         self._on_close = on_close
+        self._verifier = verifier
 
     @property
     def exhausted(self) -> bool:
@@ -116,8 +143,13 @@ class S3ByteStream:
 
     def read(self, size: int = -1) -> bytes:
         buf = self._response.read(size)
-        if not buf:
+        if buf:
+            if self._verifier is not None:
+                self._verifier.update(buf)
+        elif not self._exhausted:
             self._exhausted = True
+            if self._verifier is not None:
+                self._verifier.check()  # raises ChecksumMismatch on the final read
         return buf
 
     def __enter__(self):
@@ -395,6 +427,7 @@ class Connection:
         *,
         into: None = None,
         charset: str | None = None,
+        verify: bool = True,
     ) -> tuple["S3ByteStream", dict[str, str]] | tuple[None, dict[str, str]]: ...
 
     @overload
@@ -408,6 +441,7 @@ class Connection:
         *,
         into: type[bytes],
         charset: str | None = None,
+        verify: bool = True,
     ) -> tuple[bytes | None, dict[str, str]]: ...
 
     @overload
@@ -421,6 +455,7 @@ class Connection:
         *,
         into: type[str],
         charset: str | None = None,
+        verify: bool = True,
     ) -> tuple[str | None, dict[str, str]]: ...
 
     @overload
@@ -434,6 +469,7 @@ class Connection:
         *,
         into: "PathLike[str] | IO[bytes] | IO[str]",
         charset: str | None = None,
+        verify: bool = True,
     ) -> tuple[int | None, dict[str, str]]: ...
 
     def get_object2(
@@ -446,6 +482,7 @@ class Connection:
         *,
         into: "type[bytes] | type[str] | PathLike[str] | IO[bytes] | IO[str] | None" = None,
         charset: str | None = None,
+        verify: bool = True,
     ) -> tuple["S3ByteStream | bytes | str | int | None", dict[str, str]]:
         """
         Fetch an S3 object, returning its body and headers.
@@ -479,6 +516,11 @@ class Connection:
                      writable. Required if the stored Content-Type carries no
                      charset and the destination declares none; all sources that
                      are present must agree. Not allowed with the other forms.
+            verify: Check the body against the checksum S3 returns for the
+                    object (SHA256, SHA1 or CRC32; others are skipped, as are
+                    byte-range fetches, which carry no checksum). Costs no
+                    memory. A mismatch raises ChecksumMismatch before any value
+                    is returned, or from the final read() of a stream.
 
         Returns:
             (S3ByteStream, headers) — into=None. Caller MUST always use
@@ -495,6 +537,7 @@ class Connection:
         Raises:
             ValueError: On any unexpected HTTP response status; with into=str,
                         when no charset is known or two sources disagree.
+            ChecksumMismatch: The body does not match S3's checksum (a ValueError).
 
         Examples:
             # Basic streaming download — always use as context manager
@@ -561,7 +604,8 @@ class Connection:
                 # reading stale body bytes as its status line.
                 self._disconnect()
 
-        stream = S3ByteStream(response, on_close=_on_close)
+        verifier = _verifier_for(resp_headers) if verify else None
+        stream = S3ByteStream(response, on_close=_on_close, verifier=verifier)
         if into is None:
             return (stream, resp_headers)
 
@@ -1831,6 +1875,50 @@ def _same_charset(a: str, b: str) -> bool:
 def _header(headers: dict[str, str], name: str) -> str | None:
     """Case-insensitive header lookup."""
     return next((v for k, v in headers.items() if k.lower() == name.lower()), None)
+
+
+class _Verifier:
+    """Hashes a body as it streams past and compares it to S3's checksum."""
+
+    def __init__(self, algorithm: str, expected: str):
+        if algorithm not in ("SHA256", "SHA1", "CRC32"):
+            raise ValueError(f"cannot verify {algorithm}")
+        self.algorithm = algorithm
+        self.expected = expected
+        self._hasher = sha256() if algorithm == "SHA256" else sha1()
+        self._crc = 0
+
+    def update(self, chunk: bytes) -> None:
+        if self.algorithm == "CRC32":
+            self._crc = zlib.crc32(chunk, self._crc)
+        else:
+            self._hasher.update(chunk)
+
+    def check(self) -> None:
+        digest = self._crc.to_bytes(4, "big") if self.algorithm == "CRC32" else self._hasher.digest()
+        actual = b2a_base64(digest).strip().decode("ascii")
+        if actual != self.expected:
+            raise ChecksumMismatch(self.algorithm, self.expected, actual)
+
+
+# Checksums we can verify, strongest first. S3 also sends CRC32C and CRC64NVME,
+# which need a native library to compute at streaming speed, so they are skipped.
+_VERIFIABLE = (("x-amz-checksum-sha256", "SHA256"), ("x-amz-checksum-sha1", "SHA1"),
+               ("x-amz-checksum-crc32", "CRC32"))
+
+
+def _verifier_for(headers: dict[str, str]) -> "_Verifier | None":
+    """Pick a verifier from a GET's response headers, or None if there is nothing
+    we can check: no checksum, an algorithm we skip, a byte range (S3 sends no
+    checksum for those) or a COMPOSITE checksum of a multipart upload, which is
+    not a hash of the bytes."""
+    if (_header(headers, "x-amz-checksum-type") or "FULL_OBJECT").upper() != "FULL_OBJECT":
+        return None
+    for name, algorithm in _VERIFIABLE:
+        expected = _header(headers, name)
+        if expected:
+            return _Verifier(algorithm, expected)
+    return None
 
 
 def _read_all(stream: "S3ByteStream") -> bytes:

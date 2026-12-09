@@ -4,6 +4,9 @@ Mirrors the put rules: bytes are handed back untouched, str needs a charset
 from the stored Content-Type or from charset=, and nothing is guessed.
 """
 
+import zlib
+from binascii import b2a_base64
+from hashlib import sha1, sha256
 from unittest import mock
 
 import pytest
@@ -284,3 +287,106 @@ def test_no_body_returns_none_for_destinations(make_into, tmp_path):
             into.close()
     assert body is None
     assert not (tmp_path / "x").exists()
+
+
+# --- verification ---------------------------------------------------------------
+
+def _b64(digest: bytes) -> str:
+    return b2a_base64(digest).strip().decode("ascii")
+
+
+RAW = b"0123456789" * 1000
+SHA256_OK = {"x-amz-checksum-sha256": _b64(sha256(RAW).digest()), "x-amz-checksum-type": "FULL_OBJECT"}
+SHA256_BAD = {"x-amz-checksum-sha256": _b64(sha256(b"other").digest()), "x-amz-checksum-type": "FULL_OBJECT"}
+
+
+@pytest.mark.parametrize("into", [bytes, str, "path", "writable"])
+def test_verify_passes_for_matching_body(into, tmp_path):
+    headers = dict(SHA256_OK, **{"Content-Type": "text/plain; charset=ascii"})
+    conn = _conn_returning(RAW, headers)
+    if into == "path":
+        into = tmp_path / "out"
+    elif into == "writable":
+        into = open(tmp_path / "out2", "wb")
+    try:
+        body, _ = conn.get_object2("b", "k", into=into)
+    finally:
+        if hasattr(into, "close"):
+            into.close()
+    assert body is not None
+
+
+@pytest.mark.parametrize("into", [bytes, str, "path", "writable"])
+def test_verify_raises_before_returning_a_value(into, tmp_path):
+    headers = dict(SHA256_BAD, **{"Content-Type": "text/plain; charset=ascii"})
+    conn = _conn_returning(RAW, headers)
+    if into == "path":
+        into = tmp_path / "out"
+    elif into == "writable":
+        into = open(tmp_path / "out2", "wb")
+    try:
+        with pytest.raises(s3lib.ChecksumMismatch) as e:
+            conn.get_object2("b", "k", into=into)
+    finally:
+        if hasattr(into, "close"):
+            into.close()
+    assert e.value.algorithm == "SHA256"
+    assert e.value.expected == SHA256_BAD["x-amz-checksum-sha256"]
+    assert e.value.actual == SHA256_OK["x-amz-checksum-sha256"]
+    assert isinstance(e.value, ValueError)  # existing except ValueError still catches it
+    assert not (tmp_path / "out").exists()  # no corrupt file left behind
+
+
+def test_verify_stream_raises_on_the_final_read():
+    conn = _conn_returning(RAW, SHA256_BAD)
+    stream, _ = conn.get_object2("b", "k")
+    with stream:
+        first = stream.read(len(RAW) // 2)
+        second = stream.read(len(RAW))
+        assert first + second == RAW  # the bytes are handed out first
+        with pytest.raises(s3lib.ChecksumMismatch):
+            stream.read()
+
+
+def test_verify_stream_not_read_to_the_end_is_not_checked():
+    conn = _conn_returning(RAW, SHA256_BAD)
+    conn._disconnect = mock.Mock()
+    stream, _ = conn.get_object2("b", "k")
+    with stream:
+        stream.read(10)  # early exit: no verdict, no exception
+
+
+def test_verify_false_skips_the_check():
+    conn = _conn_returning(RAW, SHA256_BAD)
+    data, _ = conn.get_object2("b", "k", into=bytes, verify=False)
+    assert data == RAW
+
+
+def test_verify_sha1_and_crc32():
+    sha1_hdr = {"x-amz-checksum-sha1": _b64(sha1(RAW).digest())}
+    crc_hdr = {"x-amz-checksum-crc32": _b64(zlib.crc32(RAW).to_bytes(4, "big"))}
+    assert _conn_returning(RAW, sha1_hdr).get_object2("b", "k", into=bytes)[0] == RAW
+    assert _conn_returning(RAW, crc_hdr).get_object2("b", "k", into=bytes)[0] == RAW
+    bad_crc = {"x-amz-checksum-crc32": _b64(b"\x00\x00\x00\x00")}
+    with pytest.raises(s3lib.ChecksumMismatch, match="CRC32"):
+        _conn_returning(RAW, bad_crc).get_object2("b", "k", into=bytes)
+
+
+def test_verify_prefers_the_strongest_checksum_present():
+    headers = dict(SHA256_BAD, **{"x-amz-checksum-crc32": _b64(zlib.crc32(RAW).to_bytes(4, "big"))})
+    with pytest.raises(s3lib.ChecksumMismatch, match="SHA256"):
+        _conn_returning(RAW, headers).get_object2("b", "k", into=bytes)
+
+
+def test_verify_skips_algorithms_we_cannot_compute():
+    headers = {"x-amz-checksum-crc64nvme": "Ud+uipeW0Sg=", "x-amz-checksum-type": "FULL_OBJECT"}
+    assert _conn_returning(RAW, headers).get_object2("b", "k", into=bytes)[0] == RAW
+
+
+def test_verify_skips_composite_checksums():
+    headers = dict(SHA256_BAD, **{"x-amz-checksum-type": "COMPOSITE"})
+    assert _conn_returning(RAW, headers).get_object2("b", "k", into=bytes)[0] == RAW
+
+
+def test_verify_with_no_checksum_headers_is_a_plain_read():
+    assert _conn_returning(RAW, {}).get_object2("b", "k", into=bytes)[0] == RAW

@@ -311,6 +311,8 @@ with Connection(access_id, secret) as s3:
 
 These are the inverse of what `put_object2` accepts: a Path, a binary handle, or a text handle, with the same rule that the library never guesses or rewrites an encoding.
 
+**Integrity.** `get_object2` asks S3 for the object's checksum and verifies the body against it as the bytes stream past, at no memory cost. SHA-256, SHA-1 and CRC32 are checked; CRC32C and CRC64NVME need a native library and are skipped, as are byte-range fetches, which carry no checksum. A mismatch raises `s3lib.ChecksumMismatch`, a `ValueError`, before `into=` returns anything, or from the final `read()` of a stream. A stream that is not read to the end is not verified. Pass `verify=False` to skip the check.
+
 #### get_object (low-level)
 
 `get_object` returns the raw `HTTPResponse`. Conditional responses (304, 412) are returned as status codes — no exception is raised.

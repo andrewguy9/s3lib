@@ -274,6 +274,29 @@ def test_s3_round_trip_matrix(enc, kind, tmp_path):
             conn.delete_object(BUCKET, key)
 
 
+def test_s3_get_verifies_against_the_stored_sha256():
+    """put_object2 sends a SHA256 by default; the GET checks the body against it."""
+    access_id, secret_key = _creds()
+    raw = bytes(range(256)) * 64
+    key = "test_matrix_verify"
+    with s3lib.Connection(access_id, secret_key) as conn:
+        try:
+            result = conn.put_object2(BUCKET, key, raw)
+            assert result and result["checksum"]
+            _, headers = conn.get_object2(BUCKET, key, into=bytes)
+            assert headers["x-amz-checksum-sha256"] == result["checksum"]
+            # The verifier ran: a stream whose bytes we tamper with is rejected.
+            stream, headers = conn.get_object2(BUCKET, key)
+            with stream:
+                assert stream._verifier is not None and stream._verifier.algorithm == "SHA256"
+                stream._verifier.update(b"tamper")
+                stream.read(len(raw))
+                with pytest.raises(s3lib.ChecksumMismatch):
+                    stream.read()
+        finally:
+            conn.delete_object(BUCKET, key)
+
+
 def test_s3_bytes_without_charset_get_s3_default_content_type():
     access_id, secret_key = _creds()
     raw = b"\x00\x01binary\xff"
