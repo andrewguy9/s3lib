@@ -233,3 +233,65 @@ def test_s3_bytes_without_charset_get_s3_default_content_type():
             assert _get(conn, key) == (raw, "binary/octet-stream")
         finally:
             conn.delete_object(BUCKET, key)
+
+
+# --- Streams at an offset --------------------------------------------------------
+
+
+class FailOnceSock(FakeSock):
+    """Accepts the headers and the body, then drops the connection.
+
+    http.client sends the headers in one sendall and a readable body in the
+    next, so failing on the second call leaves the stream fully consumed.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+
+    def sendall(self, data):
+        super().sendall(data)
+        self.calls += 1
+        if self.calls == 2:
+            raise ConnectionResetError("dropped")
+
+
+def wire_put_retrying(socks, data, **kwargs):
+    """Each (re)connect takes the next socket. Returns parsed requests per socket."""
+    pending = iter(socks)
+    with s3lib.Connection("someaccess", b"somesecret", region="us-east-1") as conn:
+
+        def connect():
+            if conn.conn is None:
+                http = HTTPConnection("s3.amazonaws.com", 443)
+                http.sock = next(pending)  # type: ignore[assignment]
+                conn.conn = http
+                conn._current_endpoint = conn.host
+
+        conn._connect = connect  # type: ignore[method-assign]
+        conn.put_object2("bucket", "key", data, **kwargs)
+    return [_parse_request(bytes(s.sent)) for s in socks if b"\r\n\r\n" in s.sent]
+
+
+@pytest.mark.parametrize("kind", ("bytesio", "rb_file"))
+def test_wire_stream_uploads_from_its_current_position(kind, tmp_path):
+    raw = ENCODINGS["utf-8"].encode("utf-8")
+    handle = make_handle(kind, ENCODINGS["utf-8"], "utf-8", tmp_path)
+    try:
+        handle.seek(4)
+        req, body = wire_put(handle)
+    finally:
+        handle.close()
+    assert body == raw[4:]
+    assert req["content-length"] == str(len(raw) - 4)
+
+
+def test_wire_retry_resends_the_same_bytes_from_the_offset():
+    raw = b"0123456789"
+    stream = io.BytesIO(raw)
+    stream.seek(4)
+    requests = wire_put_retrying([FailOnceSock(), FakeSock()], stream)
+    assert len(requests) == 2
+    for _, req, body in requests:
+        assert body == raw[4:]
+        assert req["content-length"] == "6"

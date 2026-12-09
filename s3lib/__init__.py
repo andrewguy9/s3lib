@@ -976,6 +976,12 @@ class Connection:
         max_retries = 3  # Retry on connection errors
         last_error = None
 
+        # A seekable body uploads from its current position. Remember where that
+        # is so a retry or redirect re-sends exactly the same bytes.
+        content_start: int | None = None
+        if isinstance(content, SeekTell) and _can_tell(content):
+            content_start = content.tell()
+
         for attempt in range(max_redirects):
             for retry in range(max_retries):
                 try:
@@ -991,6 +997,7 @@ class Connection:
                         content,
                         sha256_hint=sha256_hint,
                         md5_hint=md5_hint,
+                        content_start=content_start,
                     )
                     break  # Success, exit retry loop
                 except (
@@ -1052,6 +1059,7 @@ class Connection:
         content: WIRE_CONTENT,
         sha256_hint: bytes | None = None,
         md5_hint: bytes | None = None,
+        content_start: int | None = None,
     ) -> HTTPResponse:
         """
         Inner request method that performs a single S3 request.
@@ -1068,6 +1076,8 @@ class Connection:
                          Converts to hex for x-amz-content-sha256 header (signature).
             md5_hint: Pre-calculated MD5 digest as bytes (16 bytes) to skip recalculation.
                       Converts to base64 for Content-MD5 header.
+            content_start: Position a seekable body started at; each attempt
+                           rewinds to it so retries re-send the same bytes.
         """
         # Build the URI path and host for the request
         # Use regional endpoints for non us-east-1 to avoid redirects
@@ -1225,21 +1235,22 @@ class Connection:
                     pass
 
         try:
-            # Seek file-like objects back to the beginning for retry safety.
-            # This handles the case where s3lib's internal retry loop (for connection errors)
-            # is retrying with a file handle that was partially/fully consumed by a previous attempt.
-            # Note: For non-seekable streams (pipes), caller should handle retries by providing
-            # fresh file handles (e.g., farmfs's retryFdIo2 calls getSrcHandle() for each retry).
-            if isinstance(content, SeekTell):
+            # Rewind a seekable body to where it started, so a retry after a
+            # partially sent attempt re-sends the same bytes. Uploads go from the
+            # stream's position at call time, not from 0. Non-seekable streams
+            # (pipes) cannot be rewound; callers retry with a fresh handle.
+            if content_start is not None and isinstance(content, SeekTell):
                 try:
                     current_pos = content.tell()
-                    if current_pos != 0:
+                    if current_pos != content_start:
                         logger.debug(
-                            "File was at position %s, seeking back to 0", current_pos
+                            "Body was at position %s, seeking back to %s",
+                            current_pos,
+                            content_start,
                         )
-                        content.seek(0)
-                except Exception:
-                    pass  # If seek fails (non-seekable stream), proceed anyway
+                        content.seek(content_start)
+                except OSError:
+                    pass
 
             request_call_start = time()
             self.conn.request(method, resource, content, headers, encode_chunked=False)
