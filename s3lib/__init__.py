@@ -87,8 +87,9 @@ class S3ByteStream:
       - If the stream was fully exhausted by read(), the HTTP connection is
         already clean and remains open for reuse (keep-alive).
       - If the stream was not fully consumed (early exit), the underlying
-        response is closed, triggering a reconnect on the next request.
-        This avoids draining potentially large amounts of unwanted data.
+        response is closed without draining it, and the Connection drops its
+        socket so the next request reconnects. This avoids draining
+        potentially large amounts of unwanted data.
 
     An optional on_close callback fires in __exit__ after cleanup, allowing
     callers to track stream lifetime and enforce handle discipline.
@@ -106,6 +107,11 @@ class S3ByteStream:
         self._exhausted = False
         self._on_close = on_close
 
+    @property
+    def exhausted(self) -> bool:
+        """True once read() has returned b"", meaning the body is fully consumed."""
+        return self._exhausted
+
     def read(self, size: int = -1) -> bytes:
         buf = self._response.read(size)
         if not buf:
@@ -118,7 +124,8 @@ class S3ByteStream:
     def __exit__(self, exc_type, exc_val, exc_tb):
         if not self._exhausted:
             # Not fully consumed — close to avoid draining a potentially large body.
-            # The connection will reconnect on the next request.
+            # Closing the response alone does not free the socket of the unread
+            # bytes; the on_close hook is where the Connection drops the socket.
             self._response.close()
         if self._on_close:
             self._on_close()
@@ -452,8 +459,14 @@ class Connection:
 
         def _on_close():
             self._outstanding_response = None
+            if not stream.exhausted:
+                # The body was abandoned and the socket still holds the rest of
+                # it. Drop the socket so the next request reconnects instead of
+                # reading stale body bytes as its status line.
+                self._disconnect()
 
-        return (S3ByteStream(response, on_close=_on_close), resp_headers)
+        stream = S3ByteStream(response, on_close=_on_close)
+        return (stream, resp_headers)
 
     def get_object_url(self, bucket: str, key: str, proto="https") -> str:
         """get a public url for the object in the bucket."""

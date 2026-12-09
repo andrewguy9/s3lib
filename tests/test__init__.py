@@ -438,6 +438,42 @@ def test_get_object2_stream_early_exit_closes():
     mock_resp.close.assert_called_once()
 
 
+def test_get_object2_early_exit_disconnects():
+    """An abandoned body leaves unread bytes on the socket, so the socket must go."""
+    from unittest import mock
+
+    conn = Connection("someaccess", b"somesecret")
+    mock_resp = mock.Mock()
+    mock_resp.read.return_value = b"some data"
+    conn._s3_get_request = lambda *a, **kw: (mock_resp, {})
+    conn._disconnect = mock.Mock()
+
+    stream, _ = conn.get_object2("bucket", "key")
+    with stream:
+        stream.read(4)
+
+    conn._disconnect.assert_called_once()
+    assert conn._outstanding_response is None
+
+
+def test_get_object2_exhausted_keeps_connection():
+    """A fully read body leaves the socket clean, so it is kept for reuse."""
+    from unittest import mock
+
+    conn = Connection("someaccess", b"somesecret")
+    mock_resp = mock.Mock()
+    mock_resp.read.side_effect = [b"data", b""]
+    conn._s3_get_request = lambda *a, **kw: (mock_resp, {})
+    conn._disconnect = mock.Mock()
+
+    stream, _ = conn.get_object2("bucket", "key")
+    with stream:
+        while stream.read(65536):
+            pass
+
+    conn._disconnect.assert_not_called()
+
+
 def test_get_object2_on_close_called_on_exit():
     """on_close callback fires when the stream context manager exits."""
     from unittest import mock
