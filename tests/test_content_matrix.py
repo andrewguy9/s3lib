@@ -1,0 +1,241 @@
+"""
+Round-trip matrix: encodings x handle types x charset= x Content-Type.
+
+The wire tests drive the real put_object through the real http.client
+serializer against a fake socket, then assert the body bytes that would reach
+S3 are exactly the expected encoding of the text, and that the headers follow
+the Content-Type rules. The S3 tests repeat a slice of the matrix for real.
+"""
+
+import io
+import os
+from binascii import b2a_base64
+from hashlib import md5, sha256
+from http.client import HTTPConnection
+
+import pytest
+
+import s3lib
+
+# Each encoding gets a text it can represent, with CRLF so newline translation
+# would show up as damage.
+ENCODINGS = {
+    "utf-8": "café €\r\n日本\n",
+    "utf-8-sig": "café €\r\n日本\n",
+    "utf-16": "café €\r\n日本\n",
+    "cp1252": "café €\r\n",
+    "latin-1": "café\r\n",
+    "ascii": "plain text\r\n",
+}
+TEXT_HANDLES = ("str", "stringio", "r_file")
+BINARY_HANDLES = ("bytes", "bytesio", "rb_file")
+HANDLES = BINARY_HANDLES + TEXT_HANDLES
+IN_MEMORY = {"bytes", "str", "stringio"}
+CONTENT_TYPES = (None, "text/plain", "application/octet-stream", "with-charset")
+
+RESPONSE = b'HTTP/1.1 200 OK\r\nETag: "abc"\r\nContent-Length: 0\r\n\r\n'
+
+
+class FakeSock:
+    def __init__(self):
+        self.sent = bytearray()
+
+    def sendall(self, data):
+        self.sent += data
+
+    def makefile(self, mode, *args, **kwargs):
+        return io.BytesIO(RESPONSE)
+
+    def close(self):
+        pass
+
+    def fileno(self):
+        raise OSError("fake socket")
+
+    def settimeout(self, timeout):
+        pass
+
+
+def _parse_request(raw: bytes):
+    head, body = raw.split(b"\r\n\r\n", 1)
+    lines = head.decode("latin-1").split("\r\n")
+    headers = {}
+    for line in lines[1:]:
+        name, _, value = line.partition(":")
+        headers[name.strip().lower()] = value.strip()
+    return lines[0], headers, body
+
+
+def wire_put(data, charset=None, headers=None):
+    """Run put_object against a fake socket; return (request headers, body)."""
+    sock = FakeSock()
+    with s3lib.Connection("someaccess", b"somesecret", region="us-east-1") as conn:
+        http = HTTPConnection("s3.amazonaws.com", 443)
+        http.sock = sock  # type: ignore[assignment]
+        conn.conn = http
+        conn._current_endpoint = conn.host
+        conn.put_object("bucket", "key", data, headers=headers, charset=charset)
+    _, req_headers, body = _parse_request(bytes(sock.sent))
+    return req_headers, body
+
+
+def make_handle(kind, text, enc, tmp_path):
+    raw = text.encode(enc)
+    if kind == "bytes":
+        return raw
+    if kind == "bytesio":
+        return io.BytesIO(raw)
+    if kind == "str":
+        return text
+    if kind == "stringio":
+        return io.StringIO(text)
+    path = tmp_path / f"payload.{enc}"
+    path.write_bytes(raw)
+    if kind == "rb_file":
+        return open(path, "rb")
+    if kind == "r_file":
+        return open(path, "r", encoding=enc)
+    raise AssertionError(kind)
+
+
+def expected_content_type(kind, enc, charset, content_type):
+    if content_type is not None:
+        return content_type
+    if charset is not None or kind == "r_file":
+        return f"text/plain; charset={enc}"
+    return None
+
+
+def b64(digest: bytes) -> str:
+    return b2a_base64(digest).strip().decode("ascii")
+
+
+@pytest.mark.parametrize("content_type", CONTENT_TYPES)
+@pytest.mark.parametrize("charset", (None, "match"))
+@pytest.mark.parametrize("kind", HANDLES)
+@pytest.mark.parametrize("enc", ENCODINGS)
+def test_wire_matrix(enc, kind, charset, content_type, tmp_path):
+    text = ENCODINGS[enc]
+    raw = text.encode(enc)
+    charset = enc if charset == "match" else None
+    ct = f"text/plain; charset={enc}" if content_type == "with-charset" else content_type
+    headers = {"Content-Type": ct} if ct else None
+    handle = make_handle(kind, text, enc, tmp_path)
+    try:
+        # A text payload with no encoding from any source cannot be sent.
+        no_source = charset is None and content_type != "with-charset"
+        if kind in ("str", "stringio") and no_source:
+            with pytest.raises(TypeError, match="charset"):
+                wire_put(handle, charset, headers)
+            return
+
+        req, body = wire_put(handle, charset, headers)
+    finally:
+        if hasattr(handle, "close"):
+            handle.close()
+
+    # Payload reaches the wire undamaged.
+    assert body == raw
+    assert req["content-length"] == str(len(raw))
+
+    # Content-Type rules.
+    assert req.get("content-type") == expected_content_type(kind, enc, charset, ct)
+
+    # Integrity headers are computed over the same bytes that were sent.
+    if kind in IN_MEMORY:
+        assert req["x-amz-content-sha256"] == sha256(raw).hexdigest()
+        assert req["x-amz-checksum-sha256"] == b64(sha256(raw).digest())
+        assert req["content-md5"] == b64(md5(raw).digest())
+    else:
+        assert req["x-amz-content-sha256"] == "UNSIGNED-PAYLOAD"
+        assert "content-md5" not in req
+        assert "x-amz-checksum-sha256" not in req
+
+
+@pytest.mark.parametrize(
+    "kind, charset, content_type",
+    [
+        ("bytes", "latin-1", "text/plain; charset=utf-8"),
+        ("str", "utf-8", "text/plain; charset=latin-1"),
+        ("r_file", "latin-1", None),  # file opened as utf-8
+        ("r_file", None, "text/plain; charset=latin-1"),  # file opened as utf-8
+    ],
+)
+def test_wire_disagreeing_charsets_raise(kind, charset, content_type, tmp_path):
+    handle = make_handle(kind, ENCODINGS["utf-8"], "utf-8", tmp_path)
+    headers = {"Content-Type": content_type} if content_type else None
+    try:
+        with pytest.raises(ValueError, match="disagrees"):
+            wire_put(handle, charset, headers)
+    finally:
+        if hasattr(handle, "close"):
+            handle.close()
+
+
+def test_wire_unseekable_pipe_is_sent_intact():
+    raw = ENCODINGS["utf-8"].encode("utf-8")
+    r, w = os.pipe()
+    os.write(w, raw)
+    os.close(w)
+    with os.fdopen(r, "rb") as pipe:
+        req, body = wire_put(pipe)
+    assert body == raw
+    assert req["content-length"] == str(len(raw))
+
+
+# --- Against S3 (skips without credentials) ------------------------------------
+
+
+def _creds():
+    try:
+        from s3lib.ui import load_creds
+
+        return load_creds(None)
+    except Exception:
+        pytest.skip("No AWS credentials available")
+
+
+BUCKET = "s3libtestbucket"
+
+
+def _get(conn, key):
+    stream, headers = conn.get_object2(BUCKET, key)
+    assert stream is not None
+    return stream.read(), headers.get("Content-Type")
+
+
+@pytest.mark.parametrize("enc", ENCODINGS)
+def test_s3_round_trip_matrix(enc, tmp_path):
+    access_id, secret_key = _creds()
+    text = ENCODINGS[enc]
+    raw = text.encode(enc)
+    want_ct = f"text/plain; charset={enc}"
+    keys = []
+    with s3lib.Connection(access_id, secret_key) as conn:
+        try:
+            for kind in ("bytes", "str", "r_file"):
+                key = f"test_matrix_{enc}_{kind}"
+                keys.append(key)
+                handle = make_handle(kind, text, enc, tmp_path)
+                try:
+                    charset = None if kind == "r_file" else enc
+                    assert conn.put_object2(BUCKET, key, handle, charset=charset)
+                finally:
+                    if hasattr(handle, "close"):
+                        handle.close()
+                assert _get(conn, key) == (raw, want_ct), kind
+        finally:
+            for key in keys:
+                conn.delete_object(BUCKET, key)
+
+
+def test_s3_bytes_without_charset_get_s3_default_content_type():
+    access_id, secret_key = _creds()
+    raw = b"\x00\x01binary\xff"
+    key = "test_matrix_default_ct"
+    with s3lib.Connection(access_id, secret_key) as conn:
+        try:
+            assert conn.put_object2(BUCKET, key, raw)
+            assert _get(conn, key) == (raw, "binary/octet-stream")
+        finally:
+            conn.delete_object(BUCKET, key)
