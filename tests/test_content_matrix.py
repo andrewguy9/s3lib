@@ -172,15 +172,44 @@ def test_wire_disagreeing_charsets_raise(kind, charset, content_type, tmp_path):
             handle.close()
 
 
-def test_wire_unseekable_pipe_is_sent_intact():
-    raw = ENCODINGS["utf-8"].encode("utf-8")
+def _pipe_of(raw: bytes):
     r, w = os.pipe()
     os.write(w, raw)
     os.close(w)
-    with os.fdopen(r, "rb") as pipe:
-        req, body = wire_put(pipe)
+    return os.fdopen(r, "rb")
+
+
+class BareReader:
+    """A Readable with nothing but read(): no seek, tell or fileno."""
+
+    def __init__(self, raw: bytes):
+        self._buf = io.BytesIO(raw)
+
+    def read(self, size: int = -1) -> bytes:
+        return self._buf.read(size)
+
+
+@pytest.mark.parametrize("make", (_pipe_of, BareReader))
+def test_wire_unmeasurable_stream_is_spooled_and_hashed(make):
+    raw = ENCODINGS["utf-8"].encode("utf-8")
+    stream = make(raw)
+    try:
+        req, body = wire_put(stream)
+    finally:
+        if hasattr(stream, "close"):
+            stream.close()
     assert body == raw
     assert req["content-length"] == str(len(raw))
+    # Spooling hashes the bytes as they pass, so a pipe gets integrity for free.
+    assert req["x-amz-content-sha256"] == sha256(raw).hexdigest()
+    assert req["x-amz-checksum-sha256"] == b64(sha256(raw).digest())
+
+
+def test_wire_retry_resends_a_spooled_pipe():
+    raw = b"piped bytes"
+    with _pipe_of(raw) as pipe:
+        requests = wire_put_retrying([FailOnceSock(), FakeSock()], pipe)
+    assert [body for _, _, body in requests] == [raw, raw]
 
 
 # --- Against S3 (skips without credentials) ------------------------------------

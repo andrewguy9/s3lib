@@ -17,10 +17,11 @@ from http.client import (
 from logging import DEBUG, getLogger
 from logging import basicConfig as logging_basicConfig
 from os import environ, fstat
+from tempfile import TemporaryFile
 from stat import S_ISREG, ST_SIZE
 from sys import stderr
 from time import time
-from typing import TypedDict
+from typing import IO, TypedDict
 from urllib.parse import quote
 from xml.etree.ElementTree import Element, SubElement, tostring
 from xml.etree.ElementTree import fromstring as parse
@@ -28,7 +29,7 @@ from xml.etree.ElementTree import fromstring as parse
 from .pool import ConnectionLease, ConnectionPool  # noqa: F401
 from .sigv4 import HTTP_METHOD, get_timestamp, hash_str_payload, sign_request_v4
 from .utils import batchify, raise_http_resp_error
-from .types import CONTENT, WIRE_CONTENT, SeekTell, HasFileno
+from .types import CONTENT, WIRE_CONTENT, Readable, SeekTell, HasFileno
 
 # Configure module-level logger
 logger = getLogger(__name__)
@@ -844,6 +845,51 @@ class Connection:
         headers: dict[str, str] = dict(extra_headers) if extra_headers else {}
         content: WIRE_CONTENT = _prepare_content(data, charset, headers)
 
+        # S3 needs Content-Length up front and a retry needs to re-send the
+        # same bytes. A stream we cannot measure (pipe, socket, bare reader)
+        # is spooled to a temp file, hashed on the way through, so it gets
+        # both, at O(1) memory.
+        spool: IO[bytes] | None = None
+        content_length = _content_length(content)
+        if content_length is None:
+            assert isinstance(content, Readable)
+            spool, content_length, digest = _spool(content)
+            content = spool
+            if sha256_hint is None:
+                sha256_hint = digest
+                if checksum_algorithm is None:
+                    checksum_algorithm = "SHA256"
+        try:
+            return self._s3_put_prepared(
+                bucket,
+                key,
+                content,
+                content_length,
+                headers,
+                sha256_hint,
+                checksum_algorithm,
+                if_none_match,
+                if_match,
+                md5_hint,
+            )
+        finally:
+            if spool is not None:
+                spool.close()
+
+    def _s3_put_prepared(
+        self,
+        bucket: str,
+        key: str,
+        content: WIRE_CONTENT,
+        content_length: int,
+        headers: dict[str, str],
+        sha256_hint: bytes | None,
+        checksum_algorithm: str | None,
+        if_none_match: bool,
+        if_match: str | None,
+        md5_hint: bytes | None,
+    ) -> tuple[int, list]:
+        """Second half of _s3_put_request: content is measured and in wire form."""
         # Determine which checksum algorithm to use.
         # Default to SHA256 for bytes — best effort, no error if not possible.
         user_requested_algo = checksum_algorithm is not None
@@ -886,33 +932,6 @@ class Connection:
         if if_match:
             headers["If-Match"] = f'"{if_match}"'
 
-        # Determine content-length
-        if isinstance(content, bytes):
-            content_length = len(content)
-        elif isinstance(content, SeekTell) and _can_tell(content):
-            # Seekable stream (e.g. BytesIO, open file) — measure without reading
-            pos = content.tell()
-            content.seek(0, 2)  # seek to end
-            content_length = content.tell() - pos
-            content.seek(pos)  # seek back to original position
-        elif isinstance(content, HasFileno):
-            try:
-                filestat = fstat(content.fileno())
-                is_regular_file = S_ISREG(filestat.st_mode)
-            except OSError:
-                # fileno() exists but raised (e.g. non-blocking pipe)
-                is_regular_file = False
-            if is_regular_file:
-                content_length = filestat[ST_SIZE]
-            else:
-                # Special file (e.g. stdin/pipe) — read into buffer to get length.
-                # TODO we are reading the ENTIRE STREAM we should not do that.
-                #      If we have to have a content length, we can stream into a
-                #      temp file and use that for buffering/checksumming.
-                content = content.read()
-                content_length = len(content)
-        else:
-            raise TypeError(f"Cannot determine content-length of type {type(content)}")
         headers["content-length"] = str(content_length)
 
         resp = self._s3_request(
@@ -1497,6 +1516,50 @@ def _can_tell(stream: SeekTell) -> bool:
     except OSError:
         return False
     return True
+
+
+def _content_length(content: WIRE_CONTENT) -> int | None:
+    """
+    Byte length of content from its current position, measured without
+    reading it; None if that is not possible (pipe, socket, bare reader).
+    """
+    if isinstance(content, bytes):
+        return len(content)
+    if isinstance(content, SeekTell) and _can_tell(content):
+        pos = content.tell()
+        content.seek(0, 2)
+        end = content.tell()
+        content.seek(pos)
+        return end - pos
+    if isinstance(content, HasFileno):
+        try:
+            filestat = fstat(content.fileno())
+        except OSError:
+            return None
+        if S_ISREG(filestat.st_mode):
+            return filestat[ST_SIZE]
+    return None
+
+
+SPOOL_CHUNK = 1 << 20  # 1 MiB
+
+
+def _spool(content: Readable) -> tuple[IO[bytes], int, bytes]:
+    """
+    Copy a stream we cannot measure into a temp file, hashing it on the way.
+
+    Returns (file positioned at 0, length, sha256 digest). O(1) memory,
+    O(n) disk; the result is seekable so retries work. Caller closes it.
+    """
+    spool = TemporaryFile()
+    hasher = sha256()
+    length = 0
+    while chunk := content.read(SPOOL_CHUNK):
+        spool.write(chunk)
+        hasher.update(chunk)
+        length += len(chunk)
+    spool.seek(0)
+    return spool, length, hasher.digest()
 
 
 def _content_type_charset(content_type: str) -> str | None:
