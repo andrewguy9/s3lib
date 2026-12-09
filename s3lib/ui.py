@@ -286,6 +286,9 @@ s3cp -- Program copies an object from one location to another.
 Usage:
     s3cp [options] <src_bucket> <src_object> <dst_bucket> <dst_object> [--header=<header>]...
 
+Without --header the copy keeps the source's metadata (Content-Type and the
+like). With any --header, the given headers replace that metadata entirely.
+
 Options:
     --host=<host>       Name of host.
     --port=<port>       Port to connect to.
@@ -301,19 +304,23 @@ def cp_main(argv=None) -> None:
     with Connection(
         access_id, secret_key, args.get("--host"), args.get("--port"), use_ssl=use_ssl
     ) as s3:
-        headers = {}
+        # No --header: copy the source's metadata along. Any --header: the
+        # given headers replace the metadata entirely.
+        req_headers: dict[str, str] | None = None
         for header in args.get("--header", []):
             try:
                 (key, value) = header.split(":", 1)
-                headers[key] = value
             except ValueError:
                 raise ValueError(f"Header '{header}' is not of form key:value")
+            if req_headers is None:
+                req_headers = {}
+            req_headers[key] = value
         (status, headers) = s3.copy_object(
             args.get("<src_bucket>"),
             args.get("<src_object>"),
             args.get("<dst_bucket>"),
             args.get("<dst_object>"),
-            headers,
+            req_headers,
         )
         print("HTTP Code: ", status)
         for header, value in headers:

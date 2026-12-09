@@ -678,14 +678,26 @@ class Connection:
     ) -> tuple[int, list[tuple[str, str]]]:
         """Copy key from one bucket to another.
 
+        ``headers`` decides what metadata the copy gets (S3's
+        x-amz-metadata-directive):
+
+          None  - COPY: the destination keeps the source's Content-Type,
+                  charset and user metadata. The default.
+          {}    - REPLACE with nothing: the destination has no metadata
+                  (S3 records binary/octet-stream).
+          {...} - REPLACE: the given headers become the destination's whole
+                  metadata; nothing is carried over from the source.
+
         Returns (status, headers) where headers is a list of (name, value) pairs.
         """
         if headers is None:
+            directive = "COPY"
             headers = {}
         else:
+            directive = "REPLACE"
             headers = dict(headers)
         (status, resp_headers) = self._s3_copy_request(
-            src_bucket, src_key, dst_bucket, dst_key, headers
+            src_bucket, src_key, dst_bucket, dst_key, headers, directive
         )
         return (status, resp_headers)
 
@@ -1020,9 +1032,17 @@ class Connection:
         self._outstanding_response = None  # Response consumed
         return results
 
-    def _s3_copy_request(self, src_bucket, src_key, dst_bucket, dst_key, headers):
+    def _s3_copy_request(
+        self,
+        src_bucket: str,
+        src_key: str,
+        dst_bucket: str,
+        dst_key: str,
+        headers: dict[str, str],
+        directive: str,
+    ) -> tuple[int, list[tuple[str, str]]]:
         headers["x-amz-copy-source"] = f"/{src_bucket}/{src_key}"
-        headers["x-amz-metadata-directive"] = "REPLACE"
+        headers["x-amz-metadata-directive"] = directive
         resp = self._s3_request("PUT", dst_bucket, dst_key, {}, headers, b"")
         if resp.status != OK:
             raise_http_resp_error(resp)

@@ -494,8 +494,13 @@ with Connection(access_id, secret) as s3:
     # Object metadata
     headers = s3.head_object("mybucket", "file.txt")
 
-    # Copy object within or between buckets
+    # Copy object within or between buckets. The copy keeps the source's
+    # Content-Type, charset and user metadata.
     s3.copy_object("bucket1", "src.txt", "bucket2", "dst.txt")
+
+    # Pass headers to replace the metadata entirely ({} replaces it with nothing)
+    s3.copy_object("bucket1", "src.txt", "bucket2", "dst.txt",
+                   {"Content-Type": "text/csv; charset=utf-8"})
 
     # Delete one object
     s3.delete_object("mybucket", "file.txt")
