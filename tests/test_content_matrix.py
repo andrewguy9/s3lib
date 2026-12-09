@@ -293,9 +293,9 @@ def test_s3_get_verifies_against_the_stored_sha256():
             with stream:
                 assert stream._verifier is not None and stream._verifier.algorithm == "SHA256"
                 stream._verifier.update(b"tamper")
-                stream.read(len(raw))
+                # The check fires on the read that completes Content-Length bytes.
                 with pytest.raises(s3lib.ChecksumMismatch):
-                    stream.read()
+                    stream.read(len(raw))
         finally:
             conn.delete_object(BUCKET, key)
 

@@ -14,6 +14,7 @@ from http.client import (
     HTTPException,
     HTTPResponse,
     HTTPSConnection,
+    IncompleteRead,
     RemoteDisconnected,
 )
 from logging import DEBUG, getLogger
@@ -71,6 +72,7 @@ __all__ = [
     "AccessDenied",
     "PreconditionFailed",
     "ChecksumMismatch",
+    "TruncatedBody",
     "ConnectionLifecycleError",
 ]
 from .types import CONTENT, WIRE_CONTENT, ContentTyper, Readable, SeekTell, HasFileno
@@ -125,6 +127,19 @@ class ConnectionLifecycleError(Exception):
     """Raised when attempting to reuse a connection with an unconsumed response."""
 
 
+class TruncatedBody(ValueError):
+    """The connection ended before Content-Length bytes of the body arrived.
+
+    Raised from S3ByteStream.read() so a caller streaming to a file learns
+    about the short download inside the ``with`` block, before any rename.
+    """
+
+    def __init__(self, received: int, expected: int):
+        self.received = received
+        self.expected = expected
+        super().__init__(f"body truncated: received {received} of {expected} bytes")
+
+
 class ChecksumMismatch(ValueError):
     """The bytes received for an object do not match the checksum S3 holds for it.
 
@@ -161,8 +176,15 @@ class S3ByteStream:
     callers to track stream lifetime and enforce handle discipline.
 
     With a verifier, every chunk is hashed as it is read and the read() that
-    returns b"" raises ChecksumMismatch if the body does not match the
-    checksum S3 sent. A stream that is not read to the end is not verified.
+    completes the body raises ChecksumMismatch if the bytes do not match the
+    checksum S3 sent. The body is complete when read() returns b"", or as soon
+    as Content-Length bytes have been read, so a single read() with no size
+    is verified too. Verification therefore always happens inside the ``with``
+    block, before any code after it runs: write to a temp file inside the
+    block and rename after it, and a corrupt download never gets renamed. A
+    body cut short in transit raises TruncatedBody from read(), whether or not
+    a checksum was available. A stream that is not read to the end is not
+    verified.
 
     Usage:
         stream, headers = conn.get_object2(bucket, key)
@@ -177,27 +199,46 @@ class S3ByteStream:
         response: HTTPResponse,
         on_close=None,
         verifier: "_Verifier | None" = None,
+        length: int | None = None,
     ):
         self._response = response
         self._exhausted = False
         self._on_close = on_close
         self._verifier = verifier
+        self._length = length  # Content-Length, when known
+        self._bytes_read = 0
 
     @property
     def exhausted(self) -> bool:
-        """True once read() has returned b"", meaning the body is fully consumed."""
+        """True once the body is fully consumed: read() returned b"", or
+        Content-Length bytes have been read."""
         return self._exhausted
 
     def read(self, size: int = -1) -> bytes:
-        buf = self._response.read(size)
+        try:
+            buf = self._response.read(size)
+        except IncompleteRead as e:
+            # http.client raises this for an unsized read of a short body, but
+            # a sized read just returns b"" early; report both the same way.
+            self._bytes_read += len(e.partial)
+            raise TruncatedBody(self._bytes_read, self._length or self._bytes_read) from e
         if buf:
+            self._bytes_read += len(buf)
             if self._verifier is not None:
                 self._verifier.update(buf)
+            if self._length is not None and self._bytes_read >= self._length:
+                self._finish()
         elif not self._exhausted:
-            self._exhausted = True
-            if self._verifier is not None:
-                self._verifier.check()  # raises ChecksumMismatch on the final read
+            if self._length is not None and self._bytes_read < self._length:
+                raise TruncatedBody(self._bytes_read, self._length)
+            self._finish()
         return buf
+
+    def _finish(self) -> None:
+        """The body is complete; verify it once."""
+        self._exhausted = True
+        if self._verifier is not None:
+            self._verifier.check()  # raises ChecksumMismatch
 
     def __enter__(self):
         return self
@@ -671,7 +712,9 @@ class Connection:
                 self._disconnect()
 
         verifier = _verifier_for(resp_headers) if verify else None
-        stream = S3ByteStream(response, on_close=_on_close, verifier=verifier)
+        length_header = _header(resp_headers, "content-length")
+        length = int(length_header) if length_header and length_header.isdigit() else None
+        stream = S3ByteStream(response, on_close=_on_close, verifier=verifier, length=length)
         if into is None:
             return (stream, resp_headers)
 

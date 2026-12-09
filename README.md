@@ -311,7 +311,17 @@ with Connection(access_id, secret) as s3:
 
 These are the inverse of what `put_object2` accepts: a Path, a binary handle, or a text handle, with the same rule that the library never guesses or rewrites an encoding.
 
-**Integrity.** `get_object2` asks S3 for the object's checksum and verifies the body against it as the bytes stream past, at no memory cost. SHA-256, SHA-1 and CRC32 are checked; CRC32C and CRC64NVME need a native library and are skipped, as are byte-range fetches, which carry no checksum. A mismatch raises `s3lib.ChecksumMismatch`, a `ValueError`, before `into=` returns anything, or from the final `read()` of a stream. A stream that is not read to the end is not verified. Pass `verify=False` to skip the check.
+**Integrity.** `get_object2` asks S3 for the object's checksum and verifies the body against it as the bytes stream past, at no memory cost. SHA-256, SHA-1 and CRC32 are checked; CRC32C and CRC64NVME need a native library and are skipped, as are byte-range fetches, which carry no checksum. A mismatch raises `s3lib.ChecksumMismatch`, a `ValueError`, before `into=` returns anything, or from the `read()` that completes a stream, whether that is the one returning `b""` or a single `read()` that takes the whole body. Either way it happens inside the `with` block, which is what makes the temp-file pattern safe: write inside the block, rename after it, and a corrupt or truncated download is never renamed into place.
+
+```python
+stream, headers = s3.get_object2("mybucket", "big.bin")
+with open(tmp_path, "wb") as f, stream:
+    while chunk := stream.read(1 << 20):
+        f.write(chunk)          # ChecksumMismatch raises here, on the last chunk
+os.replace(tmp_path, final_path)  # only reached for a verified body
+```
+
+A body cut short in transit raises `s3lib.TruncatedBody`, also a `ValueError`, from `read()`, with or without a checksum to compare against. A stream that is not read to the end is not verified. Pass `verify=False` to skip the check.
 
 #### get_object (low-level)
 
@@ -553,7 +563,7 @@ with Connection(access_id, secret) as s3:
         text = None
 ```
 
-Separate from `S3Error`: `ChecksumMismatch` when a downloaded body does not match S3's checksum, and `ConnectionLifecycleError` for misuse of the connection. Neither is an S3 response.
+Separate from `S3Error`: `ChecksumMismatch` when a downloaded body does not match S3's checksum, `TruncatedBody` when the connection ends before the whole body arrived, and `ConnectionLifecycleError` for misuse of the connection. None of these is an S3 response.
 
 **Request ids.** S3 stamps every response with `x-amz-request-id` and `x-amz-id-2`; AWS support asks for the pair when investigating a request. Every `S3Error` exposes them as `request_id` and `extended_request_id` and puts them at the end of the first line of `str(error)`. On a successful `get_object2` or `head_object` they are in the returned headers; `s3lib.request_ids(headers)` pulls the pair out. Debug logging (`S3LIB_DEBUG=1`) prints them for every request.
 

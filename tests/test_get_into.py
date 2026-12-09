@@ -7,6 +7,7 @@ from the stored Content-Type or from charset=, and nothing is guessed.
 import zlib
 from binascii import b2a_base64
 from hashlib import sha1, sha256
+import os
 from unittest import mock
 
 import pytest
@@ -348,6 +349,59 @@ def test_verify_stream_raises_on_the_final_read():
             stream.read()
 
 
+def _conn_whole_body(body: bytes, headers: dict[str, str]) -> Connection:
+    """A Connection whose GET hands the whole body back from one read()."""
+    conn = Connection("someaccess", b"somesecret")
+    resp = mock.Mock()
+    resp.read.side_effect = [body, b""]
+    conn._s3_get_request = lambda *a, **kw: (resp, dict(headers))
+    conn._disconnect = mock.Mock()
+    return conn
+
+
+def test_verify_stream_single_read_of_whole_body_is_checked_by_content_length():
+    """read() with no size returns everything and never returns b"", so the
+    check must fire when Content-Length bytes have arrived."""
+    headers = dict(SHA256_BAD, **{"Content-Length": str(len(RAW))})
+    stream, _ = _conn_whole_body(RAW, headers).get_object2("b", "k")
+    with pytest.raises(s3lib.ChecksumMismatch):
+        with stream:
+            stream.read()
+    assert stream.exhausted
+
+
+def test_verify_stream_single_read_passes_and_keeps_the_connection():
+    headers = dict(SHA256_OK, **{"Content-Length": str(len(RAW))})
+    conn = _conn_whole_body(RAW, headers)
+    stream, _ = conn.get_object2("b", "k")
+    with stream:
+        assert stream.read() == RAW
+    assert stream.exhausted
+    conn._disconnect.assert_not_called()  # body complete: socket stays for reuse
+
+
+def test_verify_tempfile_pattern_never_renames_a_corrupt_body(tmp_path):
+    """Write inside the with block, rename after it: a mismatch raises inside
+    the block so the rename is never reached."""
+    headers = dict(SHA256_BAD, **{"Content-Length": str(len(RAW))})
+    tmp, final = tmp_path / "part", tmp_path / "final"
+    stream, _ = _conn_whole_body(RAW, headers).get_object2("b", "k")
+    with pytest.raises(s3lib.ChecksumMismatch):
+        with open(tmp, "wb") as f, stream:
+            f.write(stream.read())
+        os.replace(tmp, final)
+    assert tmp.exists() and not final.exists()
+
+
+def test_stream_without_content_length_still_finishes_on_the_empty_read():
+    stream, _ = _conn_whole_body(RAW, SHA256_OK).get_object2("b", "k")
+    with stream:
+        assert stream.read() == RAW
+        assert not stream.exhausted  # length unknown: only b"" can tell us
+        assert stream.read() == b""
+    assert stream.exhausted
+
+
 def test_verify_stream_not_read_to_the_end_is_not_checked():
     conn = _conn_returning(RAW, SHA256_BAD)
     conn._disconnect = mock.Mock()
@@ -390,3 +444,90 @@ def test_verify_skips_composite_checksums():
 
 def test_verify_with_no_checksum_headers_is_a_plain_read():
     assert _conn_returning(RAW, {}).get_object2("b", "k", into=bytes)[0] == RAW
+
+
+# --- Truncation on the wire ---------------------------------------------------
+#
+# A real HTTPResponse over a fake socket, so http.client's own behaviour is
+# exercised: an unsized read() of a short body raises IncompleteRead, while a
+# sized read() just returns b"" early. Both must surface as TruncatedBody.
+
+
+class _ServingSock:
+    def __init__(self, raw: bytes):
+        self._raw = raw
+        self.sent = bytearray()
+
+    def sendall(self, data):
+        self.sent += data
+
+    def makefile(self, mode, *args, **kwargs):
+        import io
+
+        return io.BytesIO(self._raw)
+
+    def close(self):
+        pass
+
+    def fileno(self):
+        raise OSError("fake socket")
+
+    def settimeout(self, timeout):
+        pass
+
+
+def _wire_get(body: bytes, claimed_length: int, extra_headers: dict[str, str] | None = None):
+    """Return (conn, stream) for a GET whose response claims claimed_length
+    bytes but carries only body. The conn is already entered."""
+    from http.client import HTTPConnection
+
+    head = f"HTTP/1.1 200 OK\r\nContent-Length: {claimed_length}\r\n"
+    for k, v in (extra_headers or {}).items():
+        head += f"{k}: {v}\r\n"
+    sock = _ServingSock(head.encode() + b"\r\n" + body)
+    conn = Connection("someaccess", b"somesecret", region="us-east-1")
+    conn.__enter__()
+    http = HTTPConnection("s3.amazonaws.com", 443)
+    http.sock = sock  # type: ignore[assignment]
+    conn.conn = http
+    conn._current_endpoint = conn.host
+    stream, headers = conn.get_object2("bucket", "key")
+    assert headers["Content-Length"] == str(claimed_length)
+    return conn, stream
+
+
+def test_wire_truncated_body_sized_reads_raise_truncated_body():
+    conn, stream = _wire_get(b"abc", 10, SHA256_OK)
+    with pytest.raises(s3lib.TruncatedBody) as e:
+        with stream:
+            while stream.read(2):
+                pass
+    assert (e.value.received, e.value.expected) == (3, 10)
+    assert not stream.exhausted
+    assert conn.conn is None  # socket dropped: it is not reusable
+
+
+def test_wire_truncated_body_single_read_raises_truncated_body():
+    """http.client raises IncompleteRead here; we translate it."""
+    _, stream = _wire_get(b"abc", 10)
+    with pytest.raises(s3lib.TruncatedBody) as e:
+        with stream:
+            stream.read()
+    assert (e.value.received, e.value.expected) == (3, 10)
+    assert isinstance(e.value.__cause__, __import__("http.client").client.IncompleteRead)
+
+
+def test_wire_truncation_is_caught_even_without_a_checksum():
+    _, stream = _wire_get(b"abc", 10)
+    with pytest.raises(s3lib.TruncatedBody):
+        with stream:
+            while stream.read(1 << 20):
+                pass
+
+
+def test_wire_complete_body_is_fine_and_exhausted():
+    conn, stream = _wire_get(RAW, len(RAW), SHA256_OK)
+    with stream:
+        assert stream.read() == RAW
+    assert stream.exhausted
+    assert conn.conn is not None  # kept for reuse
