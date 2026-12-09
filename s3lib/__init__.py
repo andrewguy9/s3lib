@@ -330,7 +330,7 @@ class Connection:
         start: str | None = None,
         prefix: str | None = None,
         batch_size: int | None = None,
-    ):
+    ) -> Generator[dict[str, str | None], None, None]:
         """List contents of individual bucket returning dict of all attributes."""
         continuation_token = None
         more = True
@@ -352,10 +352,12 @@ class Connection:
         start: str | None = None,
         prefix: str | None = None,
         batch_size: int | None = None,
-    ):
+    ) -> Generator[str, None, None]:
         """List contents of individual bucket."""
         for obj in self.list_bucket2(bucket, start, prefix, batch_size):
-            yield obj[LIST_BUCKET_KEY]
+            key = obj[LIST_BUCKET_KEY]
+            assert key is not None  # S3 always sends <Key> for every <Contents>
+            yield key
 
     def get_object(
         self,
