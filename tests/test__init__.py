@@ -288,6 +288,35 @@ def test_get_object_byte_range_headers():
         )
 
 
+def test_s3_get_request_range_header():
+    """A None start means byte 0, never an HTTP suffix range."""
+    from unittest import mock
+
+    conn = Connection("someaccess", b"somesecret")
+    cases = [
+        ((0, None), "bytes=0-"),
+        ((None, None), "bytes=0-"),
+        ((None, 499), "bytes=0-499"),
+        ((0, 499), "bytes=0-499"),
+        ((500, 999), "bytes=500-999"),
+        ((500, None), "bytes=500-"),
+    ]
+    for byte_range, expected in cases:
+        captured = {}
+
+        def fake_request(method, bucket, key, args, headers, content, **kw):
+            captured["headers"] = dict(headers)
+            resp = mock.Mock()
+            resp.status = 206
+            resp.getheaders.return_value = []
+            resp.read.return_value = b""
+            return resp
+
+        conn._s3_request = fake_request
+        conn._s3_get_request("bucket", "key", byte_range=byte_range)
+        assert captured["headers"]["Range"] == expected, byte_range
+
+
 def test_s3_get_request_rejects_200_for_range():
     """_s3_get_request raises ValueError if a range was requested but server returns 200."""
     from unittest import mock
