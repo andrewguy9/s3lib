@@ -105,8 +105,9 @@ class PreconditionFailed(Exception):
     """Raised when a conditional request fails (HTTP 412 Precondition Failed).
 
     This is raised by put_object() when if_none_match=True and the object
-    already exists, or when if_match is provided and the ETag doesn't match,
-    and by delete_object() when if_match is provided and the ETag doesn't match.
+    already exists, or when if_match is provided and the ETag doesn't match;
+    by delete_object() when if_match is provided and the ETag doesn't match;
+    and by copy_object() when any of its source or destination conditions fails.
     """
 
 
@@ -754,6 +755,11 @@ class Connection:
         dst_bucket: str,
         dst_key: str,
         headers: dict[str, str] | None = None,
+        *,
+        src_if_match: str | None = None,
+        src_if_none_match: str | None = None,
+        if_none_match: bool = False,
+        if_match: str | None = None,
     ) -> tuple[int, list[tuple[str, str]]]:
         """Copy key from one bucket to another.
 
@@ -767,6 +773,20 @@ class Connection:
           {...} - REPLACE: the given headers become the destination's whole
                   metadata; nothing is carried over from the source.
 
+        Conditions (ETags without quotes). Any that fails raises
+        PreconditionFailed and nothing is written; S3 does not say which one.
+
+          src_if_match:      copy only if the source's ETag still matches,
+                             i.e. copy exactly the version you looked at.
+          src_if_none_match: copy only if the source has changed since this
+                             ETag (refresh-if-changed).
+          if_none_match:     True: create the destination only if it does not
+                             exist yet.
+          if_match:          replace the destination only if its ETag still
+                             matches. A destination that is no longer there
+                             raises ValueError (S3's 404 NoSuchKey), the same
+                             rule as delete_object(if_match=).
+
         Returns (status, headers) where headers is a list of (name, value) pairs.
         """
         if headers is None:
@@ -775,8 +795,21 @@ class Connection:
         else:
             directive = "REPLACE"
             headers = dict(headers)
+        conditions = []
+        if src_if_match:
+            headers["x-amz-copy-source-if-match"] = f'"{src_if_match}"'
+            conditions.append(f"src_if_match={src_if_match!r}")
+        if src_if_none_match:
+            headers["x-amz-copy-source-if-none-match"] = f'"{src_if_none_match}"'
+            conditions.append(f"src_if_none_match={src_if_none_match!r}")
+        if if_none_match:
+            headers["If-None-Match"] = "*"
+            conditions.append("if_none_match=True")
+        if if_match:
+            headers["If-Match"] = f'"{if_match}"'
+            conditions.append(f"if_match={if_match!r}")
         (status, resp_headers) = self._s3_copy_request(
-            src_bucket, src_key, dst_bucket, dst_key, headers, directive
+            src_bucket, src_key, dst_bucket, dst_key, headers, directive, conditions
         )
         return (status, resp_headers)
 
@@ -1131,10 +1164,19 @@ class Connection:
         dst_key: str,
         headers: dict[str, str],
         directive: str,
+        conditions: list[str] | None = None,
     ) -> tuple[int, list[tuple[str, str]]]:
         headers["x-amz-copy-source"] = f"/{src_bucket}/{src_key}"
         headers["x-amz-metadata-directive"] = directive
         resp = self._s3_request("PUT", dst_bucket, dst_key, {}, headers, b"")
+        if resp.status == 412:
+            resp.read()
+            self._outstanding_response = None
+            raise PreconditionFailed(
+                "Precondition failed copying "
+                f"/{src_bucket}/{src_key} to /{dst_bucket}/{dst_key}: "
+                "one of " + ", ".join(conditions or []) + " did not hold"
+            )
         if resp.status != OK:
             raise_http_resp_error(resp)
         resp.read()  # NOTE: Should be zero size response. Required to reset the connection.

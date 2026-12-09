@@ -502,6 +502,11 @@ with Connection(access_id, secret) as s3:
     s3.copy_object("bucket1", "src.txt", "bucket2", "dst.txt",
                    {"Content-Type": "text/csv; charset=utf-8"})
 
+    # Conditional copy. Any condition that fails raises PreconditionFailed.
+    s3.copy_object("b", "src", "b", "dst", src_if_match=src_etag)   # exactly the version you saw
+    s3.copy_object("b", "src", "b", "dst", if_none_match=True)      # create dst only if absent
+    s3.copy_object("b", "src", "b", "dst", if_match=dst_etag)       # replace dst only if unchanged
+
     # Delete one object
     s3.delete_object("mybucket", "file.txt")
 
