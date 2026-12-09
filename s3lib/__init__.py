@@ -28,7 +28,7 @@ from xml.etree.ElementTree import fromstring as parse
 from .pool import ConnectionLease, ConnectionPool  # noqa: F401
 from .sigv4 import HTTP_METHOD, get_timestamp, hash_str_payload, sign_request_v4
 from .utils import batchify, raise_http_resp_error
-from .types import CONTENT, SeekTell, HasFileno
+from .types import CONTENT, WIRE_CONTENT, SeekTell, HasFileno
 
 # Configure module-level logger
 logger = getLogger(__name__)
@@ -674,7 +674,7 @@ class Connection:
     ##########################
 
     def _s3_get_service_request(self) -> bytes:
-        resp = self._s3_request("GET", None, None, {}, {}, "")
+        resp = self._s3_request("GET", None, None, {}, {}, b"")
         if resp.status != OK:
             raise_http_resp_error(resp)
         data = resp.read()  # TODO HAS A PAYLOAD, MAYBE NOT BEST READ CANDIDATE.
@@ -707,7 +707,7 @@ class Connection:
             args["max-keys"] = str(max_keys)
 
         for _read_attempt in range(3):
-            resp = self._s3_request("GET", bucket, None, args, {}, "")
+            resp = self._s3_request("GET", bucket, None, args, {}, b"")
             if resp.status != OK:
                 raise_http_resp_error(resp)
             try:
@@ -766,7 +766,7 @@ class Connection:
         # 206 when a range was requested, 200 for a full object fetch.
         expected_success = 206 if byte_range is not None else 200
 
-        resp = self._s3_request("GET", bucket, key, {}, headers, "")
+        resp = self._s3_request("GET", bucket, key, {}, headers, b"")
         resp_headers = dict(resp.getheaders())
 
         if resp.status in (304, 412):
@@ -784,7 +784,7 @@ class Connection:
     def _s3_head_request(self, bucket: str, key: str) -> tuple[int, list[tuple[str, str]]]:
         # Request checksums in response headers
         headers = {"x-amz-checksum-mode": "ENABLED"}
-        resp = self._s3_request("HEAD", bucket, key, {}, headers, "")
+        resp = self._s3_request("HEAD", bucket, key, {}, headers, b"")
         if resp.status != OK:
             raise_http_resp_error(resp)
         resp.read()  # NOTE: Should be zero size response. Required to reset the connection.
@@ -792,7 +792,7 @@ class Connection:
         return (resp.status, resp.getheaders())
 
     def _s3_delete_request(self, bucket: str, key: str) -> tuple[int, list[tuple[str, str]]]:
-        resp = self._s3_request("DELETE", bucket, key, {}, {}, "")
+        resp = self._s3_request("DELETE", bucket, key, {}, {}, b"")
         if resp.status != NO_CONTENT:
             raise_http_resp_error(resp)
         resp.read()  # NOTE: Should be zero size response. Required to reset the connection
@@ -811,7 +811,7 @@ class Connection:
     def _s3_copy_request(self, src_bucket, src_key, dst_bucket, dst_key, headers):
         headers["x-amz-copy-source"] = f"/{src_bucket}/{src_key}"
         headers["x-amz-metadata-directive"] = "REPLACE"
-        resp = self._s3_request("PUT", dst_bucket, dst_key, {}, headers, "")
+        resp = self._s3_request("PUT", dst_bucket, dst_key, {}, headers, b"")
         if resp.status != OK:
             raise_http_resp_error(resp)
         resp.read()  # NOTE: Should be zero size response. Required to reset the connection.
@@ -842,12 +842,12 @@ class Connection:
             ValueError: If checksum calculation requested but not possible for streaming data
         """
         headers: dict[str, str] = dict(extra_headers) if extra_headers else {}
-        data = _prepare_content(data, charset, headers)
+        content: WIRE_CONTENT = _prepare_content(data, charset, headers)
 
         # Determine which checksum algorithm to use.
-        # Default to SHA256 for str/bytes — best effort, no error if not possible.
+        # Default to SHA256 for bytes — best effort, no error if not possible.
         user_requested_algo = checksum_algorithm is not None
-        if checksum_algorithm is None and isinstance(data, (str, bytes)):
+        if checksum_algorithm is None and isinstance(content, bytes):
             checksum_algorithm = "SHA256"
 
         if checksum_algorithm:
@@ -856,26 +856,25 @@ class Connection:
                 checksum_value = b2a_base64(sha256_hint).strip().decode("ascii")
             else:
                 checksum_value = calculate_checksum_if_possible(
-                    data, checksum_algorithm
+                    content, checksum_algorithm
                 )
                 if not checksum_value:
                     if user_requested_algo:
                         raise ValueError(
-                            f"Cannot calculate {checksum_algorithm} checksum for streaming data. "
-                            "Provide sha256_hint or use str/bytes data."
+                            f"Cannot calculate {checksum_algorithm} checksum for streaming content. "
+                            "Provide sha256_hint or use bytes content."
                         )
                     else:
                         checksum_algorithm = None
 
-                # Derive sha256_hint from data so _s3_request can reuse it for signing
+                # Derive sha256_hint from content so _s3_request can reuse it for signing
                 if (
                     checksum_value
                     and checksum_algorithm == "SHA256"
                     and sha256_hint is None
-                    and isinstance(data, (str, bytes))
+                    and isinstance(content, bytes)
                 ):
-                    data_bytes = data.encode("utf-8") if isinstance(data, str) else data
-                    sha256_hint = sha256(data_bytes).digest()
+                    sha256_hint = sha256(content).digest()
 
             if checksum_algorithm and checksum_value:
                 headers["x-amz-checksum-algorithm"] = checksum_algorithm
@@ -888,17 +887,17 @@ class Connection:
             headers["If-Match"] = f'"{if_match}"'
 
         # Determine content-length
-        if isinstance(data, (str, bytes)):
-            content_length = len(data)
-        elif isinstance(data, SeekTell):
+        if isinstance(content, bytes):
+            content_length = len(content)
+        elif isinstance(content, SeekTell):
             # Seekable stream (e.g. BytesIO, open file) — measure without reading
-            pos = data.tell()
-            data.seek(0, 2)  # seek to end
-            content_length = data.tell() - pos
-            data.seek(pos)  # seek back to original position
-        elif isinstance(data, HasFileno):
+            pos = content.tell()
+            content.seek(0, 2)  # seek to end
+            content_length = content.tell() - pos
+            content.seek(pos)  # seek back to original position
+        elif isinstance(content, HasFileno):
             try:
-                filestat = fstat(data.fileno())
+                filestat = fstat(content.fileno())
                 is_regular_file = S_ISREG(filestat.st_mode)
             except OSError:
                 # fileno() exists but raised (e.g. non-blocking pipe)
@@ -910,10 +909,10 @@ class Connection:
                 # TODO we are reading the ENTIRE STREAM we should not do that.
                 #      If we have to have a content length, we can stream into a
                 #      temp file and use that for buffering/checksumming.
-                data = data.read()
-                content_length = len(data)
+                content = content.read()
+                content_length = len(content)
         else:
-            raise TypeError(f"Cannot determine content-length of type {type(data)}")
+            raise TypeError(f"Cannot determine content-length of type {type(content)}")
         headers["content-length"] = str(content_length)
 
         resp = self._s3_request(
@@ -922,7 +921,7 @@ class Connection:
             key,
             {},
             headers,
-            data,
+            content,
             sha256_hint=sha256_hint,
             md5_hint=md5_hint,
         )
@@ -945,7 +944,7 @@ class Connection:
         key: str | None,
         args: dict[str, str | None],
         headers: dict[str, str],
-        content: CONTENT,
+        content: WIRE_CONTENT,
         sha256_hint: bytes | None = None,
         md5_hint: bytes | None = None,
     ) -> HTTPResponse:
@@ -1050,7 +1049,7 @@ class Connection:
         key: str | None,
         args: dict[str, str | None],
         headers: dict[str, str],
-        content: CONTENT,
+        content: WIRE_CONTENT,
         sha256_hint: bytes | None = None,
         md5_hint: bytes | None = None,
     ) -> HTTPResponse:
@@ -1115,7 +1114,7 @@ class Connection:
             # Use provided pre-calculated digest (bytes)
             # Convert to hex for x-amz-content-sha256 header
             payload_hash = sha256_hint.hex()
-        elif isinstance(content, (str, bytes)):
+        elif isinstance(content, bytes):
             # Calculate hash (returns hex-encoded string)
             payload_hash = hash_str_payload(content)
         else:
@@ -1202,8 +1201,6 @@ class Connection:
                         content_info = "file (size unknown)"
                 elif isinstance(content, bytes):
                     content_info = f"bytes ({len(content)} bytes)"
-                elif isinstance(content, str):
-                    content_info = f"string ({len(content)} chars)"
 
             logger.debug(
                 "Starting %s request to %s, content: %s, socket: %s",
@@ -1464,12 +1461,11 @@ def sign(secret, string_to_sign):
     return b2a_base64(hashed.digest()).strip()
 
 
-def sign_content_if_possible(content: CONTENT) -> str:
+def sign_content_if_possible(content: WIRE_CONTENT) -> str:
     # TODO if the content is a proper file, it would also be possible.
-    if content != "" and isinstance(content, (str, bytes)):
+    if isinstance(content, bytes) and content != b"":
         return sign_content(content)
-    else:
-        return ""
+    return ""
 
 
 def sign_content(content: bytes | str) -> str:
@@ -1502,7 +1498,7 @@ def _same_charset(a: str, b: str) -> bool:
 
 def _prepare_content(
     data: CONTENT, charset: str | None, headers: dict[str, str]
-) -> CONTENT:
+) -> WIRE_CONTENT:
     """
     Coerce text content to bytes and record its charset, without rewriting
     any header the caller supplied.
@@ -1616,18 +1612,20 @@ def calculate_checksum(content, algorithm):
     return b2a_base64(digest).strip().decode("ascii")
 
 
-def calculate_checksum_if_possible(content, algorithm):
+def calculate_checksum_if_possible(content: WIRE_CONTENT, algorithm: str) -> str:
     """
-    Calculate checksum if content is str/bytes, otherwise return empty string.
+    Calculate checksum if content is in-memory bytes, otherwise return empty string.
+
+    Text must already be encoded (see charset= on put_object); str is not hashed.
 
     Args:
         content: Data to hash
         algorithm: 'SHA256', 'SHA1', or 'MD5'
 
     Returns:
-        Base64-encoded checksum, or '' if content is not str/bytes
+        Base64-encoded checksum, or '' if content is not bytes
     """
-    if content != "" and isinstance(content, (str, bytes)):
+    if isinstance(content, bytes) and content != b"":
         return calculate_checksum(content, algorithm)
     return ""
 

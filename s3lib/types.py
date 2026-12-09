@@ -25,4 +25,10 @@ class HasFileno(Readable, Protocol):
     def fileno(self) -> int: ...
 
 
+# What callers may hand to put_object: text is accepted and coerced at the top
+# of the put path by _prepare_content.
 CONTENT = str | bytes | Readable
+
+# What travels below _prepare_content: bytes already in memory, or a binary
+# stream. No text, so no encoding decisions are made down there.
+WIRE_CONTENT = bytes | Readable

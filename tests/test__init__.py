@@ -213,7 +213,7 @@ def test_connection_reset_recovery():
         conn._connect = mock_connect
 
         with pytest.raises(ConnectionResetError):
-            conn._s3_request("GET", "bucket", "key", {}, {}, "")
+            conn._s3_request("GET", "bucket", "key", {}, {}, b"")
 
     # Should have tried 3 times (initial + 2 retries)
     assert call_count[0] == 3
