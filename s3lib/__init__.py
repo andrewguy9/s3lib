@@ -17,12 +17,14 @@ from http.client import (
 )
 from logging import DEBUG, getLogger
 from logging import basicConfig as logging_basicConfig
+import os
+from contextlib import suppress
 from os import PathLike, environ, fstat
 from tempfile import TemporaryFile
 from stat import S_ISREG, ST_SIZE
 from sys import stderr
 from time import time
-from typing import IO, TypedDict, overload
+from typing import IO, TypedDict, cast, overload
 from urllib.parse import quote
 from xml.etree.ElementTree import Element, SubElement, tostring
 from xml.etree.ElementTree import fromstring as parse
@@ -421,6 +423,7 @@ class Connection:
         charset: str | None = None,
     ) -> tuple[str | None, dict[str, str]]: ...
 
+    @overload
     def get_object2(
         self,
         bucket: str,
@@ -429,9 +432,21 @@ class Connection:
         if_none_match: str | None = None,
         byte_range: tuple[int | None, int | None] | None = None,
         *,
-        into: type[bytes] | type[str] | None = None,
+        into: "PathLike[str] | IO[bytes] | IO[str]",
         charset: str | None = None,
-    ) -> tuple["S3ByteStream | bytes | str | None", dict[str, str]]:
+    ) -> tuple[int | None, dict[str, str]]: ...
+
+    def get_object2(
+        self,
+        bucket: str,
+        key: str,
+        if_match: str | None = None,
+        if_none_match: str | None = None,
+        byte_range: tuple[int | None, int | None] | None = None,
+        *,
+        into: "type[bytes] | type[str] | PathLike[str] | IO[bytes] | IO[str] | None" = None,
+        charset: str | None = None,
+    ) -> tuple["S3ByteStream | bytes | str | int | None", dict[str, str]]:
         """
         Fetch an S3 object, returning its body and headers.
 
@@ -453,9 +468,17 @@ class Connection:
                   reads the whole body and returns it. ``str`` reads the whole
                   body and decodes it; the charset comes from the object's
                   stored Content-Type or from ``charset``. Never guessed.
-            charset: The encoding to decode with when ``into=str``. Required if
-                     the stored Content-Type carries no charset; if both are
-                     present they must agree. Only allowed with ``into=str``.
+                  A ``pathlib.Path`` is opened "wb", written to in chunks and
+                  closed; an existing file is overwritten. A binary writable
+                  (``open(p, "wb")``, ``sys.stdout.buffer``) receives the bytes
+                  in chunks and is left open. A text-mode writable receives the
+                  stored bytes through its ``.buffer``, so its ``encoding`` must
+                  agree with the object's charset if both are known; the object
+                  is never transcoded. A ``StringIO`` is treated like ``str``.
+            charset: The encoding of the text, when ``into`` is ``str`` or a text
+                     writable. Required if the stored Content-Type carries no
+                     charset and the destination declares none; all sources that
+                     are present must agree. Not allowed with the other forms.
 
         Returns:
             (S3ByteStream, headers) — into=None. Caller MUST always use
@@ -464,6 +487,7 @@ class Connection:
                 consumed, the connection will be force-closed on exit, preventing reuse.
             (bytes, headers) — into=bytes. The body has been read in full.
             (str, headers) — into=str. The body has been read and decoded.
+            (int, headers) — into=Path or a writable. The number of bytes written.
             (None, headers) — no body, whatever ``into`` was. Either:
                 - 304: if_none_match matched, object unchanged
                 - 412: if_match failed, object has changed
@@ -483,6 +507,10 @@ class Connection:
             data, headers = conn.get_object2(bucket, key, into=bytes)
             text, headers = conn.get_object2(bucket, key, into=str)  # charset from Content-Type
             text, headers = conn.get_object2(bucket, key, into=str, charset="utf-8")
+
+            # Large objects: stream to a file or a writable, O(1) memory
+            n, headers = conn.get_object2(bucket, key, into=Path("download.bin"))
+            n, headers = conn.get_object2(bucket, key, into=sys.stdout.buffer)
 
             # Caching — skip download if unchanged
             stream, headers = conn.get_object2(bucket, key, if_none_match=cached_etag)
@@ -505,10 +533,15 @@ class Connection:
             with stream:
                 header_bytes = stream.read()
         """
-        if into not in (None, bytes, str):
-            raise TypeError(f"into must be None, bytes or str, not {into!r}")
-        if charset is not None and into is not str:
-            raise ValueError("charset= is only meaningful with into=str")
+        text_sink = isinstance(into, io.TextIOBase)
+        if into not in (None, bytes, str) and not (
+            isinstance(into, PathLike) or text_sink or hasattr(into, "write")
+        ):
+            raise TypeError(
+                f"into must be None, bytes, str, a Path or a writable, not {into!r}"
+            )
+        if charset is not None and into is not str and not text_sink:
+            raise ValueError("charset= is only meaningful with into=str or a text writable")
 
         response, resp_headers = self._s3_get_request(
             bucket,
@@ -532,14 +565,19 @@ class Connection:
         if into is None:
             return (stream, resp_headers)
 
-        if into is bytes:
-            with stream:
-                return (_read_all(stream), resp_headers)
+        # Everything below runs inside the stream's context: an error raised
+        # before the body is read then closes the response without draining it.
         with stream:
-            # Resolve the charset before reading: a bad request then raises out
-            # of the context, which closes the response without draining it.
-            decode_with = _resolve_get_charset(resp_headers, charset)
-            return (_read_all(stream).decode(decode_with), resp_headers)
+            if into is bytes:
+                return (_read_all(stream), resp_headers)
+            if into is str:
+                decode_with = _resolve_get_charset(resp_headers, charset)
+                return (_read_all(stream).decode(decode_with), resp_headers)
+            if isinstance(into, PathLike):
+                return (_copy_to_path(stream, into), resp_headers)
+            if isinstance(into, io.TextIOBase):
+                return (_copy_to_text(stream, into, resp_headers, charset), resp_headers)
+            return (_copy_to(stream, cast("IO[bytes]", into)), resp_headers)
 
     def get_object_url(self, bucket: str, key: str, proto="https") -> str:
         """get a public url for the object in the bucket."""
@@ -1822,6 +1860,55 @@ def _resolve_get_charset(headers: dict[str, str], charset: str | None) -> str:
             f"{content_type!r} has none, so pass charset="
         )
     return resolved
+
+
+def _copy_to(stream: "S3ByteStream", sink: "IO[bytes]") -> int:
+    """Copy a stream to a binary writable in chunks. Returns bytes written."""
+    written = 0
+    while chunk := stream.read(SPOOL_CHUNK):
+        sink.write(chunk)
+        written += len(chunk)
+    return written
+
+
+def _copy_to_path(stream: "S3ByteStream", path: "PathLike[str]") -> int:
+    """Write a stream to path, overwriting. A failed copy leaves no partial file."""
+    try:
+        with open(path, "wb") as f:
+            return _copy_to(stream, f)
+    except BaseException:
+        with suppress(OSError):
+            os.unlink(path)
+        raise
+
+
+def _copy_to_text(
+    stream: "S3ByteStream",
+    sink: io.TextIOBase,
+    headers: dict[str, str],
+    charset: str | None,
+) -> int:
+    """Write a stream to a text-mode writable without transcoding.
+
+    A text file handle has a binary ``.buffer``: the stored bytes go there
+    untouched, and the handle's encoding counts as a charset source that must
+    agree with the others. A StringIO has no buffer, so the body is decoded
+    like ``into=str`` and written as text.
+    """
+    sink_encoding = getattr(sink, "encoding", None)
+    buffer = getattr(sink, "buffer", None)
+    if buffer is not None and sink_encoding is not None:
+        if charset is not None and not _same_charset(charset, sink_encoding):
+            raise ValueError(
+                f"charset {charset!r} disagrees with the destination's encoding "
+                f"{sink_encoding!r}"
+            )
+        _resolve_get_charset(headers, sink_encoding)  # must agree with what is stored
+        sink.flush()  # pending text writes go before our bytes
+        return _copy_to(stream, buffer)
+    text = _read_all(stream).decode(_resolve_get_charset(headers, charset))
+    sink.write(text)
+    return len(text)
 
 
 def _prepare_content(

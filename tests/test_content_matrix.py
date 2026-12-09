@@ -261,6 +261,13 @@ def test_s3_round_trip_matrix(enc, kind, tmp_path):
             # The stored charset is enough to get the text back untouched.
             assert conn.get_object2(BUCKET, key, into=str)[0] == text
             assert conn.get_object2(BUCKET, key, into=bytes)[0] == raw
+            # Streamed destinations reproduce the stored bytes exactly.
+            dest = tmp_path / "down.bin"
+            assert conn.get_object2(BUCKET, key, into=dest)[0] == len(raw)
+            assert dest.read_bytes() == raw
+            with open(tmp_path / "down.txt", "w", encoding=enc, newline="") as f:
+                conn.get_object2(BUCKET, key, into=f)
+            assert (tmp_path / "down.txt").read_bytes() == raw
         finally:
             if hasattr(handle, "close"):
                 handle.close()

@@ -291,6 +291,26 @@ with Connection(access_id, secret) as s3:
 
 With `into=str`, a `charset=` that disagrees with the stored Content-Type raises `ValueError`, and so does an object whose Content-Type carries no charset when none is given. Bytes are decoded exactly as stored: no newline translation.
 
+For large objects, `into=` can also be a destination. The body is copied in chunks, so memory stays O(1), and the first element is the number of bytes written.
+
+```python
+from pathlib import Path
+
+with Connection(access_id, secret) as s3:
+    # A Path is opened "wb", written and closed; an existing file is overwritten
+    n, headers = s3.get_object2("mybucket", "big.iso", into=Path("big.iso"))
+
+    # A binary writable receives the bytes and is left open
+    n, headers = s3.get_object2("mybucket", "big.iso", into=sys.stdout.buffer)
+
+    # A text-mode writable receives the stored bytes through its .buffer; its
+    # encoding must agree with the object's charset. Nothing is transcoded.
+    with open("notes.txt", "w", encoding="utf-8", newline="") as f:
+        n, headers = s3.get_object2("mybucket", "notes.txt", into=f)
+```
+
+These are the inverse of what `put_object2` accepts: a Path, a binary handle, or a text handle, with the same rule that the library never guesses or rewrites an encoding.
+
 #### get_object (low-level)
 
 `get_object` returns the raw `HTTPResponse`. Conditional responses (304, 412) are returned as status codes — no exception is raised.
