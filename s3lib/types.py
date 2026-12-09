@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from os import PathLike
 from typing import Literal, Protocol, runtime_checkable
 
@@ -34,3 +35,7 @@ CONTENT = str | bytes | Readable | PathLike[str]
 # What travels below _prepare_content: bytes already in memory, or a binary
 # stream. No text, so no encoding decisions are made down there.
 WIRE_CONTENT = bytes | Readable
+
+# Decides a Content-Type from the key and the content as the caller passed it;
+# None means "no opinion". See guess_content_type for the extension-based one.
+ContentTyper = Callable[[str, CONTENT], str | None]

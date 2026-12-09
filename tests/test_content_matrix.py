@@ -85,8 +85,8 @@ def wire_put(data, charset=None, headers=None):
     )
 
 
-def wire_put2(data, **kwargs):
-    return _capture(lambda c: c.put_object2("bucket", "key", data, **kwargs))
+def wire_put2(data, key="key", **kwargs):
+    return _capture(lambda c: c.put_object2("bucket", key, data, **kwargs))
 
 
 def make_handle(kind, text, enc, tmp_path):
@@ -403,3 +403,69 @@ def test_str_is_text_not_a_path(tmp_path):
     path.write_bytes(b"file contents")
     req, body = wire_put2(str(path), charset="utf-8")
     assert body == str(path).encode("utf-8")
+
+
+# --- content_type ----------------------------------------------------------------------
+
+guess = s3lib.guess_content_type
+
+
+def test_wire_content_type_str_is_sent_verbatim_even_with_charset():
+    req, _ = wire_put2(b"a,b", content_type="text/csv", charset="utf-8")
+    assert req["content-type"] == "text/csv"
+
+
+def test_wire_default_does_not_infer():
+    req, _ = wire_put2(b"<p>", key="page.html")
+    assert "content-type" not in req
+
+
+@pytest.mark.parametrize(
+    "key, data, charset, want",
+    [
+        ("img.png", b"\x89PNG", None, "image/png"),
+        ("page.html", b"<p>", None, "text/html"),
+        ("page.html", b"<p>", "utf-8", "text/html; charset=utf-8"),
+        ("page.html", "<p>", "utf-8", "text/html; charset=utf-8"),
+        ("data.json", b"{}", "utf-8", "application/json"),  # not text/*: no append
+        ("blob.tar.gz", b"\x1f\x8b", None, None),  # encoding implied: no opinion
+        ("noext", b"x", None, None),
+        ("noext", b"x", "utf-8", "text/plain; charset=utf-8"),  # falls through
+    ],
+)
+def test_wire_guess_content_type(key, data, charset, want):
+    req, _ = wire_put2(data, key=key, charset=charset, content_type=guess)
+    assert req.get("content-type") == want
+
+
+def test_wire_guess_content_type_with_text_file(tmp_path):
+    path = tmp_path / "notes.md"
+    path.write_bytes(b"# hi\n")
+    with open(path, "r", encoding="utf-8") as f:
+        req, body = wire_put2(f, key="notes.md", content_type=guess)
+    assert body == b"# hi\n"
+    assert req["content-type"] == "text/markdown; charset=utf-8"
+
+
+def test_wire_custom_content_typer_receives_key_and_data():
+    seen = []
+
+    def typer(key, data):
+        seen.append((key, data))
+        return "application/x-custom"
+
+    req, _ = wire_put2(b"payload", key="k", content_type=typer)
+    assert seen == [("k", b"payload")]
+    assert req["content-type"] == "application/x-custom"
+
+
+def test_wire_content_typer_returning_none_falls_through():
+    req, _ = wire_put2(b"x", content_type=lambda k, d: None)
+    assert "content-type" not in req
+    req, _ = wire_put2(b"x", charset="utf-8", content_type=lambda k, d: None)
+    assert req["content-type"] == "text/plain; charset=utf-8"
+
+
+def test_wire_content_typer_charset_must_agree():
+    with pytest.raises(ValueError, match="disagrees"):
+        wire_put2(b"x", charset="utf-8", content_type=lambda k, d: "text/plain; charset=latin-1")

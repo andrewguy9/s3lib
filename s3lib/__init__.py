@@ -1,5 +1,6 @@
 import codecs
 import io
+import mimetypes
 import ssl
 from binascii import b2a_base64
 from collections.abc import Generator, Iterable
@@ -29,7 +30,7 @@ from xml.etree.ElementTree import fromstring as parse
 from .pool import ConnectionLease, ConnectionPool  # noqa: F401
 from .sigv4 import HTTP_METHOD, get_timestamp, hash_str_payload, sign_request_v4
 from .utils import batchify, raise_http_resp_error
-from .types import CONTENT, WIRE_CONTENT, Readable, SeekTell, HasFileno
+from .types import CONTENT, WIRE_CONTENT, ContentTyper, Readable, SeekTell, HasFileno
 
 # Configure module-level logger
 logger = getLogger(__name__)
@@ -589,6 +590,7 @@ class Connection:
         if_match: str | None = None,
         charset: str | None = None,
         *,
+        content_type: str | ContentTyper | None = None,
         size: int | None = None,
         retries: int | None = None,
     ) -> "PutResult | None":
@@ -612,6 +614,13 @@ class Connection:
             charset: Encoding of the payload. Required for str data, which is
                 encoded with it before sending. Recorded as the Content-Type
                 charset when no Content-Type header is supplied.
+            content_type: The object's Content-Type. A str is sent verbatim. A
+                callable (key, data) -> str | None decides it; pass
+                s3lib.guess_content_type to infer from the key's extension. If
+                it returns text/* without a charset and one is known, the charset
+                is appended. None (default) sends none and S3 records
+                binary/octet-stream, unless a charset is known, in which case
+                text/plain; charset=X is sent.
             size: Byte length of a stream that cannot be measured (pipe, socket).
                 Without it such a stream is spooled to a temp file, hashed and
                 sent with retries. With it the stream is sent directly, once,
@@ -662,6 +671,7 @@ class Connection:
                 if_none_match=if_none_match,
                 if_match=if_match,
                 charset=charset,
+                content_type=content_type,
                 size=size,
                 retries=retries,
             )
@@ -846,6 +856,7 @@ class Connection:
         extra_headers: dict[str, str] | None = None,
         md5_hint=None,
         charset: str | None = None,
+        content_type: str | ContentTyper | None = None,
         size: int | None = None,
         retries: int | None = None,
     ) -> tuple[int, list]:
@@ -878,6 +889,7 @@ class Connection:
                 if_match,
                 md5_hint,
                 charset,
+                content_type,
                 size,
                 retries,
             )
@@ -897,11 +909,26 @@ class Connection:
         if_match: str | None,
         md5_hint: bytes | None,
         charset: str | None,
+        content_type: str | ContentTyper | None,
         size: int | None,
         retries: int | None,
     ) -> tuple[int, list]:
         """Middle of _s3_put_request: coerce text, measure or spool, then send."""
-        content: WIRE_CONTENT = _prepare_content(data, charset, headers)
+        inferred = False
+        if callable(content_type):
+            content_type = content_type(key, data)
+            inferred = True
+        if content_type is not None:
+            existing = _header(headers, "content-type")
+            if existing is not None and existing != content_type:
+                raise ValueError(
+                    f"content_type {content_type!r} disagrees with the Content-Type "
+                    f"header {existing!r}"
+                )
+            headers["Content-Type"] = content_type
+        content: WIRE_CONTENT = _prepare_content(
+            data, charset, headers, append_charset=inferred
+        )
 
         # S3 needs Content-Length up front and a retry needs to re-send the
         # same bytes. A stream we cannot measure (pipe, socket, bare reader)
@@ -1620,6 +1647,21 @@ def _content_length(content: WIRE_CONTENT) -> int | None:
     return None
 
 
+def guess_content_type(key: str, data: CONTENT) -> str | None:
+    """
+    Infer a Content-Type from the key's extension with the mimetypes module.
+
+    Pass as put_object2(content_type=s3lib.guess_content_type). Returns None
+    when the extension is unknown, or when it implies a content encoding such
+    as .gz, where naming the inner type would mislabel the object. The data
+    is not examined. Results depend on the machine's mime.types files.
+    """
+    content_type, encoding = mimetypes.guess_type(key)
+    if encoding is not None:
+        return None
+    return content_type
+
+
 SPOOL_CHUNK = 1 << 20  # 1 MiB
 
 
@@ -1658,8 +1700,17 @@ def _same_charset(a: str, b: str) -> bool:
         return a.lower() == b.lower()
 
 
+def _header(headers: dict[str, str], name: str) -> str | None:
+    """Case-insensitive header lookup."""
+    return next((v for k, v in headers.items() if k.lower() == name.lower()), None)
+
+
 def _prepare_content(
-    data: CONTENT, charset: str | None, headers: dict[str, str]
+    data: CONTENT,
+    charset: str | None,
+    headers: dict[str, str],
+    *,
+    append_charset: bool = False,
 ) -> WIRE_CONTENT:
     """
     Coerce text content to bytes and record its charset, without rewriting
@@ -1681,7 +1732,9 @@ def _prepare_content(
 
     Content-Type handling:
       - A caller-supplied Content-Type is sent verbatim. If it names a charset
-        that disagrees with ``charset``, raise ValueError.
+        that disagrees with ``charset``, raise ValueError. With
+        ``append_charset`` (the Content-Type was inferred by us, not written
+        by the caller) a text/* type gains ``; charset=X`` when one is known.
       - No Content-Type and a known charset: send ``text/plain; charset=X``.
       - Nothing known: send no Content-Type and let S3 apply its default.
 
@@ -1713,9 +1766,7 @@ def _prepare_content(
     elif isinstance(data, io.TextIOBase):
         data = data.read()  # in-memory text (StringIO): no bytes exist yet
 
-    content_type = next(
-        (v for k, v in headers.items() if k.lower() == "content-type"), None
-    )
+    content_type = _header(headers, "content-type")
     declared = _content_type_charset(content_type) if content_type else None
     if charset is not None:
         codecs.lookup(charset)  # fail fast on an unknown charset
@@ -1725,6 +1776,12 @@ def _prepare_content(
             )
         if content_type is None:
             headers["Content-Type"] = f"text/plain; charset={charset}"
+        elif (
+            append_charset
+            and declared is None
+            and content_type.lower().startswith("text/")
+        ):
+            headers["Content-Type"] = f"{content_type}; charset={charset}"
     elif declared is not None:
         charset = declared  # the caller's Content-Type told us the encoding
     if isinstance(data, str):
