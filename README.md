@@ -528,6 +528,32 @@ with Connection(access_id, secret) as s3:
         print(o.key, o.deleted, o.code)
 ```
 
+### Errors
+
+A failed S3 request raises `s3lib.S3Error`, which carries `status`, `reason`, S3's `code` and `message` parsed from the response, `request_id`, and the raw `headers` and `body`. The common cases have their own classes so you can catch what you mean:
+
+| Class | When |
+|---|---|
+| `NoSuchKey` | the object does not exist (404) |
+| `NoSuchBucket` | the bucket does not exist (404) |
+| `NotFound` | base of the two above; a HEAD 404 raises this, since HEAD responses have no body to say which |
+| `AccessDenied` | the credentials may not do this (403) |
+| `S3Error` | anything else; check `.code` |
+
+`S3Error` subclasses `ValueError`, which is what every failure used to raise, so existing `except ValueError` handlers keep working.
+
+```python
+from s3lib import Connection, NoSuchKey
+
+with Connection(access_id, secret) as s3:
+    try:
+        text, headers = s3.get_object2("mybucket", "config.json", into=str)
+    except NoSuchKey:
+        text = None
+```
+
+Separate from `S3Error`: `PreconditionFailed` when a conditional put, copy or delete does not hold, `ChecksumMismatch` when a downloaded body does not match S3's checksum, and `ConnectionLifecycleError` for misuse of the connection.
+
 ### Connection Options
 
 ```python

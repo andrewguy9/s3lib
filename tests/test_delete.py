@@ -257,7 +257,7 @@ def test_s3_conditional_delete():
             # Current etag: gone.
             assert conn.delete_object(BUCKET, "test_cdel_a", if_match=etag)[0] == 204
             # Conditional delete of a key that is no longer there is not silent.
-            with pytest.raises(ValueError, match="NoSuchKey"):
+            with pytest.raises(s3lib.NoSuchKey):
                 conn.delete_object(BUCKET, "test_cdel_a", if_match=etag)
 
             conn.put_object2(BUCKET, "test_cdel_b", b"hello")

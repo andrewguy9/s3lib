@@ -168,7 +168,7 @@ def test_s3_conditional_copy():
             assert conn.copy_object(BUCKET, src, BUCKET, dst, if_match=dst_etag)[0] == 200
 
             conn.delete_object(BUCKET, dst)
-            with pytest.raises(ValueError, match="NoSuchKey"):
+            with pytest.raises(s3lib.NoSuchKey):
                 conn.copy_object(BUCKET, src, BUCKET, dst, if_match=dst_etag)
             assert conn.copy_object(BUCKET, src, BUCKET, dst, if_none_match=True)[0] == 200
         finally:

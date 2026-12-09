@@ -33,6 +33,7 @@ from xml.etree.ElementTree import fromstring as parse
 from .pool import ConnectionLease, ConnectionPool  # noqa: F401
 from .sigv4 import HTTP_METHOD, get_timestamp, hash_str_payload, sign_request_v4
 from .utils import batchify, raise_http_resp_error
+from .errors import S3Error, NotFound, NoSuchKey, NoSuchBucket, AccessDenied  # noqa: F401  re-exported
 from .types import CONTENT, WIRE_CONTENT, ContentTyper, Readable, SeekTell, HasFileno
 
 # Configure module-level logger
@@ -564,8 +565,10 @@ class Connection:
                 - 412: if_match failed, object has changed
 
         Raises:
-            ValueError: On any unexpected HTTP response status; with into=str,
-                        when no charset is known or two sources disagree.
+            S3Error: On any unexpected HTTP response status (NoSuchKey for a
+                     missing object). A ValueError, as are the following.
+            ValueError: With into=str, when no charset is known or two
+                        sources disagree.
             ChecksumMismatch: The body does not match S3's checksum (a ValueError).
 
         Examples:
@@ -676,13 +679,13 @@ class Connection:
         Without ``if_match``, S3 deletes are idempotent: a key that does not
         exist is reported exactly like one that did, so this cannot tell you
         whether anything was there. The status is 204 whenever the call
-        returns; any other response raises ValueError.
+        returns; any other response raises S3Error.
 
         With ``if_match`` (an ETag without quotes), the delete only happens if
         the object's current ETag matches, and the answer changes: you asked
         "is it still what I saw?", so a mismatch raises PreconditionFailed
         with the object kept, and a key that is no longer there raises
-        ValueError (S3's 404 NoSuchKey) instead of succeeding silently.
+        NoSuchKey instead of succeeding silently.
 
         Returns (status, headers) where headers is a list of (name, value) pairs.
         """
@@ -704,7 +707,7 @@ class Connection:
         delete_objects2(). With ``quiet=True`` S3 omits the "Deleted" entries
         and only errors are yielded.
 
-        A batch that fails as a whole raises ValueError from the iteration;
+        A batch that fails as a whole raises S3Error from the iteration;
         batches already yielded were deleted. ``batch_size`` may not exceed
         1000, the S3 limit per request.
         """
@@ -735,7 +738,7 @@ class Connection:
         A key that did not exist is ``deleted`` like any other (S3 deletes are
         idempotent, with or without an etag). With ``quiet=True`` S3 omits the
         deleted entries and only failures are yielded. A batch that fails as a
-        whole raises ValueError from the iteration; batches already yielded
+        whole raises S3Error from the iteration; batches already yielded
         were deleted. ``batch_size`` may not exceed 1000, the S3 limit per
         request.
 
@@ -784,8 +787,8 @@ class Connection:
                              exist yet.
           if_match:          replace the destination only if its ETag still
                              matches. A destination that is no longer there
-                             raises ValueError (S3's 404 NoSuchKey), the same
-                             rule as delete_object(if_match=).
+                             raises NoSuchKey, the same rule as
+                             delete_object(if_match=).
 
         Returns (status, headers) where headers is a list of (name, value) pairs.
         """
@@ -1079,7 +1082,7 @@ class Connection:
             (None, headers) for conditional responses (304 or 412) — body consumed internally
 
         Raises:
-            ValueError: On unexpected HTTP status
+            S3Error: On unexpected HTTP status
         """
         headers: dict[str, str] = dict(extra_headers) if extra_headers else {}
 
