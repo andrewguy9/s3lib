@@ -275,3 +275,15 @@ def test_s3_conditional_delete():
         finally:
             for k in ("test_cdel_a", "test_cdel_b", "test_cdel_c"):
                 conn.delete_object(BUCKET, k)
+
+
+def test_delete_xml_sends_non_ascii_keys_as_utf8():
+    """S3 keys are UTF-8 on the wire; the request body must not fall back to
+    us-ascii character references."""
+    from s3lib import _render_delete_bulk_content
+
+    out = _render_delete_bulk_content(["café", ("k€", "e1")], quiet=False)
+    assert out == (
+        b"<Delete><Object><Key>caf\xc3\xa9</Key></Object>"
+        b'<Object><Key>k\xe2\x82\xac</Key><ETag>"e1"</ETag></Object></Delete>'
+    )

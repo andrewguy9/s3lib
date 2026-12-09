@@ -2399,7 +2399,9 @@ def _render_delete_bulk_content(keys: Iterable[str | tuple[str, str]], quiet: bo
             SubElement(obj, "ETag").text = f'"{etag}"'
         else:
             SubElement(obj, "Key").text = item
-    return tostring(delete)
+    # Keys are UTF-8 on the wire (S3's rule); be explicit rather than let
+    # ElementTree pick us-ascii with character references for non-ASCII keys.
+    return tostring(delete, encoding="utf-8", xml_declaration=False)
 
 
 ####################################
