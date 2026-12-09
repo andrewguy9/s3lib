@@ -43,6 +43,36 @@ from .errors import (  # noqa: F401  re-exported
     precondition_failed_from_response,
     request_ids,
 )
+
+__all__ = [
+    # connections
+    "Connection",
+    "ConnectionPool",
+    "ConnectionLease",
+    "DEFAULT_RETRIES",
+    # results and payload types
+    "S3ByteStream",
+    "PutResult",
+    "DeleteOutcome",
+    "CONTENT",
+    "ContentTyper",
+    "guess_content_type",
+    "request_ids",
+    # list_bucket2 attribute names
+    "LIST_BUCKET_KEY",
+    "LIST_BUCKET_ATTRIBUTES",
+    "LIST_BUCKET_CHECKSUM_ATTRIBUTES",
+    "LIST_BUCKET_ALL_ATTRIBUTES",
+    # errors
+    "S3Error",
+    "NotFound",
+    "NoSuchKey",
+    "NoSuchBucket",
+    "AccessDenied",
+    "PreconditionFailed",
+    "ChecksumMismatch",
+    "ConnectionLifecycleError",
+]
 from .types import CONTENT, WIRE_CONTENT, ContentTyper, Readable, SeekTell, HasFileno
 
 # Configure module-level logger
