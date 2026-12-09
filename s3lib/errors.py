@@ -5,9 +5,42 @@ failed request before this hierarchy existed, so ``except ValueError`` keeps
 working. New code should catch the specific class.
 """
 
+from collections.abc import Iterable, Mapping
 from http.client import HTTPResponse
 from xml.etree.ElementTree import ParseError
 from xml.etree.ElementTree import fromstring as parse
+
+REQUEST_ID_HEADER = "x-amz-request-id"
+EXTENDED_REQUEST_ID_HEADER = "x-amz-id-2"
+
+
+def request_ids(
+    headers: Mapping[str, str] | Iterable[tuple[str, str]],
+) -> tuple[str | None, str | None]:
+    """Return (request_id, extended_request_id) from response headers.
+
+    S3 puts both on every response, success or failure, and AWS support
+    asks for the pair when investigating a request. Header names are matched
+    case-insensitively.
+    """
+    items = headers.items() if isinstance(headers, Mapping) else headers
+    rid = xid = None
+    for k, v in items:
+        lk = k.lower()
+        if lk == REQUEST_ID_HEADER:
+            rid = v
+        elif lk == EXTENDED_REQUEST_ID_HEADER:
+            xid = v
+    return rid, xid
+
+
+def _ids_suffix(request_id: str | None, extended_request_id: str | None) -> str:
+    parts = []
+    if request_id:
+        parts.append(f"request id {request_id}")
+    if extended_request_id:
+        parts.append(f"{EXTENDED_REQUEST_ID_HEADER} {extended_request_id}")
+    return f" ({', '.join(parts)})" if parts else ""
 
 
 class S3Error(ValueError):
@@ -18,9 +51,17 @@ class S3Error(ValueError):
     code:       S3's error code from the XML body, e.g. "NoSuchKey", or None
                 when the response had no body (HEAD requests).
     message:    S3's human-readable message, or None.
-    request_id: S3's request id, useful when talking to AWS support, or None.
+    request_id: S3's request id (``x-amz-request-id``), or None. Taken from
+                the body when there is one, else from the header, so HEAD
+                failures have it too.
+    extended_request_id:
+                S3's ``x-amz-id-2`` header, or None. AWS support asks for
+                this together with request_id.
     headers:    The response headers.
     body:       The raw response body.
+
+    str() starts with a one-line summary that ends with both ids, so a log
+    line that keeps only the first line still identifies the request.
     """
 
     def __init__(
@@ -37,7 +78,8 @@ class S3Error(ValueError):
         self.reason = reason
         self.code = code
         self.message = message
-        self.request_id = request_id
+        header_rid, self.extended_request_id = request_ids(headers)
+        self.request_id = request_id or header_rid
         self.headers = headers
         self.body = body
         summary = f"{status} {reason}"
@@ -45,6 +87,7 @@ class S3Error(ValueError):
             summary += f" {code}"
         if message:
             summary += f": {message}"
+        summary += _ids_suffix(self.request_id, self.extended_request_id)
         header_lines = "".join(f"{k}: {v}\n" for k, v in headers.items())
         super().__init__(
             f"S3 request failed with: {summary}\n{status} {reason}\n{header_lines}\n"
@@ -69,6 +112,49 @@ class AccessDenied(S3Error):
     """HTTP 403: the credentials may not do this."""
 
 
+class PreconditionFailed(Exception):
+    """A conditional request did not hold (HTTP 412 Precondition Failed).
+
+    Raised by put_object() when if_none_match=True and the object already
+    exists, or when if_match is given and the ETag differs; by delete_object()
+    when if_match is given and the ETag differs; and by copy_object() when any
+    of its source or destination conditions fails.
+
+    status:     412.
+    condition:  The HTTP condition S3 says did not hold, e.g. "If-Match" or
+                "x-amz-copy-source-If-Match", or None if S3 did not say.
+    message:    S3's message, or None.
+    request_id, extended_request_id:
+                S3's ids for this request, as on S3Error.
+    headers:    The response headers.
+    body:       The raw response body.
+    """
+
+    def __init__(
+        self,
+        what: str,
+        *,
+        status: int = 412,
+        condition: str | None = None,
+        message: str | None = None,
+        request_id: str | None = None,
+        headers: dict[str, str] | None = None,
+        body: bytes = b"",
+    ):
+        self.status = status
+        self.condition = condition
+        self.message = message
+        self.headers = headers or {}
+        header_rid, self.extended_request_id = request_ids(self.headers)
+        self.request_id = request_id or header_rid
+        self.body = body
+        text = what
+        if condition:
+            text += f"; S3 says {condition} did not hold"
+        text += _ids_suffix(self.request_id, self.extended_request_id)
+        super().__init__(text)
+
+
 _BY_CODE: dict[str, type[S3Error]] = {
     "NoSuchKey": NoSuchKey,
     "NoSuchBucket": NoSuchBucket,
@@ -82,19 +168,48 @@ def _text(root, tag: str) -> str | None:
     return elem.text if elem is not None else None
 
 
-def s3_error_from_response(resp: HTTPResponse, body: bytes) -> S3Error:
-    """Build the S3Error for a failed response whose body has been read."""
-    code = message = request_id = None
+def _parse_error_body(body: bytes) -> dict[str, str | None]:
+    """Pull Code, Message, RequestId and Condition out of an S3 <Error> body.
+
+    Every value is None when the body is empty, is not XML, or is not an
+    <Error> element."""
+    fields: dict[str, str | None] = dict.fromkeys(("Code", "Message", "RequestId", "Condition"))
     if body:
         try:
             root = parse(body)
         except ParseError:
             root = None
         if root is not None and root.tag == "Error":
-            code = _text(root, "Code")
-            message = _text(root, "Message")
-            request_id = _text(root, "RequestId")
+            for tag in fields:
+                fields[tag] = _text(root, tag)
+    return fields
+
+
+def s3_error_from_response(resp: HTTPResponse, body: bytes) -> S3Error:
+    """Build the S3Error for a failed response whose body has been read."""
+    f = _parse_error_body(body)
+    code = f["Code"]
     cls = _BY_CODE.get(code or "") or _BY_STATUS.get(resp.status, S3Error)
     return cls(
-        resp.status, resp.reason, code, message, request_id, dict(resp.getheaders()), body
+        resp.status, resp.reason, code, f["Message"], f["RequestId"], dict(resp.getheaders()), body
+    )
+
+
+def precondition_failed_from_response(
+    resp: HTTPResponse, body: bytes, what: str
+) -> PreconditionFailed:
+    """Build the PreconditionFailed for a 412 whose body has been read.
+
+    ``what`` is the library's own description of the request, e.g. which
+    ETag no longer matches; S3's condition name and the request ids are
+    appended to it."""
+    f = _parse_error_body(body)
+    return PreconditionFailed(
+        what,
+        status=resp.status,
+        condition=f["Condition"],
+        message=f["Message"],
+        request_id=f["RequestId"],
+        headers=dict(resp.getheaders()),
+        body=body,
     )

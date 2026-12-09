@@ -545,6 +545,7 @@ def test_put_object2_if_none_match_returns_none_on_412():
     mock_resp = mock.Mock()
     mock_resp.status = 412
     mock_resp.read.return_value = b""
+    mock_resp.getheaders.return_value = [("x-amz-request-id", "RID412")]
 
     conn._s3_request = lambda *a, **kw: mock_resp
 
@@ -563,6 +564,7 @@ def test_put_object2_if_match_returns_none_on_412():
     mock_resp = mock.Mock()
     mock_resp.status = 412
     mock_resp.read.return_value = b""
+    mock_resp.getheaders.return_value = [("x-amz-request-id", "RID412")]
 
     conn._s3_request = lambda *a, **kw: mock_resp
 
@@ -581,11 +583,13 @@ def test_put_object_raises_precondition_failed_on_412():
     mock_resp = mock.Mock()
     mock_resp.status = 412
     mock_resp.read.return_value = b""
+    mock_resp.getheaders.return_value = [("x-amz-request-id", "RID412")]
 
     conn._s3_request = lambda *a, **kw: mock_resp
 
-    with pytest.raises(PreconditionFailed):
+    with pytest.raises(PreconditionFailed) as info:
         conn.put_object("bucket", "key", b"data", if_none_match=True)
+    assert info.value.request_id == "RID412"
 
 
 def test_automatic_region_discovery():

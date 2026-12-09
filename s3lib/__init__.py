@@ -33,7 +33,16 @@ from xml.etree.ElementTree import fromstring as parse
 from .pool import ConnectionLease, ConnectionPool  # noqa: F401
 from .sigv4 import HTTP_METHOD, get_timestamp, hash_str_payload, sign_request_v4
 from .utils import batchify, raise_http_resp_error
-from .errors import S3Error, NotFound, NoSuchKey, NoSuchBucket, AccessDenied  # noqa: F401  re-exported
+from .errors import (  # noqa: F401  re-exported
+    S3Error,
+    NotFound,
+    NoSuchKey,
+    NoSuchBucket,
+    AccessDenied,
+    PreconditionFailed,
+    precondition_failed_from_response,
+    request_ids,
+)
 from .types import CONTENT, WIRE_CONTENT, ContentTyper, Readable, SeekTell, HasFileno
 
 # Configure module-level logger
@@ -100,16 +109,6 @@ class ChecksumMismatch(ValueError):
         super().__init__(
             f"{algorithm} checksum mismatch: S3 holds {expected}, received {actual}"
         )
-
-
-class PreconditionFailed(Exception):
-    """Raised when a conditional request fails (HTTP 412 Precondition Failed).
-
-    This is raised by put_object() when if_none_match=True and the object
-    already exists, or when if_match is provided and the ETag doesn't match;
-    by delete_object() when if_match is provided and the ETag doesn't match;
-    and by copy_object() when any of its source or destination conditions fails.
-    """
 
 
 class S3ByteStream:
@@ -777,7 +776,8 @@ class Connection:
                   metadata; nothing is carried over from the source.
 
         Conditions (ETags without quotes). Any that fails raises
-        PreconditionFailed and nothing is written; S3 does not say which one.
+        PreconditionFailed and nothing is written; its ``condition`` names the
+        HTTP header S3 says did not hold, e.g. ``x-amz-copy-source-If-Match``.
 
           src_if_match:      copy only if the source's ETag still matches,
                              i.e. copy exactly the version you looked at.
@@ -1139,10 +1139,10 @@ class Connection:
             headers["If-Match"] = f'"{if_match}"'  # quotes required by HTTP
         resp = self._s3_request("DELETE", bucket, key, {}, headers, b"")
         if resp.status == 412:
-            resp.read()
+            body = resp.read()
             self._outstanding_response = None
-            raise PreconditionFailed(
-                f"Precondition failed: ETag of {key!r} no longer matches {if_match!r}"
+            raise precondition_failed_from_response(
+                resp, body, f"Precondition failed: ETag of {key!r} no longer matches {if_match!r}"
             )
         if resp.status != NO_CONTENT:
             raise_http_resp_error(resp)
@@ -1173,12 +1173,14 @@ class Connection:
         headers["x-amz-metadata-directive"] = directive
         resp = self._s3_request("PUT", dst_bucket, dst_key, {}, headers, b"")
         if resp.status == 412:
-            resp.read()
+            body = resp.read()
             self._outstanding_response = None
-            raise PreconditionFailed(
+            raise precondition_failed_from_response(
+                resp,
+                body,
                 "Precondition failed copying "
                 f"/{src_bucket}/{src_key} to /{dst_bucket}/{dst_key}: "
-                "one of " + ", ".join(conditions or []) + " did not hold"
+                "one of " + ", ".join(conditions or []) + " did not hold",
             )
         if resp.status != OK:
             raise_http_resp_error(resp)
@@ -1388,10 +1390,12 @@ class Connection:
             retries=retries,
         )
         if resp.status == 412:
-            resp.read()  # consume response body before raising
+            body = resp.read()  # consume response body before raising
             self._outstanding_response = None
-            raise PreconditionFailed(
-                "Precondition failed: object exists (if_none_match) or ETag mismatch (if_match)"
+            raise precondition_failed_from_response(
+                resp,
+                body,
+                "Precondition failed: object exists (if_none_match) or ETag mismatch (if_match)",
             )
         if resp.status != OK:
             raise_http_resp_error(resp)
@@ -1755,12 +1759,16 @@ class Connection:
             if logger.isEnabledFor(DEBUG):
                 total_duration = time() - request_start
                 sock_info_after = get_sock_info()
+                rid, xid = request_ids(resp.getheaders())
                 logger.debug(
-                    "Request completed in %.2fs (request: %.2fs, getresponse: %.2fs), status: %s, socket: %s",
+                    "Request completed in %.2fs (request: %.2fs, getresponse: %.2fs), status: %s, "
+                    "x-amz-request-id: %s, x-amz-id-2: %s, socket: %s",
                     total_duration,
                     request_call_duration,
                     getresponse_duration,
                     resp.status,
+                    rid,
+                    xid,
                     sock_info_after,
                 )
         except (

@@ -530,7 +530,7 @@ with Connection(access_id, secret) as s3:
 
 ### Errors
 
-A failed S3 request raises `s3lib.S3Error`, which carries `status`, `reason`, S3's `code` and `message` parsed from the response, `request_id`, and the raw `headers` and `body`. The common cases have their own classes so you can catch what you mean:
+A failed S3 request raises `s3lib.S3Error`, which carries `status`, `reason`, S3's `code` and `message` parsed from the response, `request_id` and `extended_request_id`, and the raw `headers` and `body`. The common cases have their own classes so you can catch what you mean:
 
 | Class | When |
 |---|---|
@@ -552,7 +552,9 @@ with Connection(access_id, secret) as s3:
         text = None
 ```
 
-Separate from `S3Error`: `PreconditionFailed` when a conditional put, copy or delete does not hold, `ChecksumMismatch` when a downloaded body does not match S3's checksum, and `ConnectionLifecycleError` for misuse of the connection.
+Separate from `S3Error`: `PreconditionFailed` when a conditional put, copy or delete does not hold, `ChecksumMismatch` when a downloaded body does not match S3's checksum, and `ConnectionLifecycleError` for misuse of the connection. `PreconditionFailed` carries `condition`, the header S3 says did not hold, plus the same `request_id`, `extended_request_id`, `headers` and `body` fields.
+
+**Request ids.** S3 stamps every response with `x-amz-request-id` and `x-amz-id-2`; AWS support asks for the pair when investigating a request. Both errors expose them as `request_id` and `extended_request_id` and put them at the end of the first line of `str(error)`. On a successful `get_object2` or `head_object` they are in the returned headers; `s3lib.request_ids(headers)` pulls the pair out. Debug logging (`S3LIB_DEBUG=1`) prints them for every request.
 
 ### Connection Options
 
