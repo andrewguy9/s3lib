@@ -83,23 +83,24 @@ Options:
 
 ### s3get - Download objects
 
-Download an object to a file:
+Download an object to a file. The object's ETag is printed, unquoted, ready for a later condition:
 
 ```bash
-s3get mybucket myfile.txt local-file.txt
+etag=$(s3get mybucket myfile.txt local-file.txt)
 ```
 
-Download to stdout:
+Download to stdout. The body is stdout, so capture the ETag with `--etag-file` if you need it:
 
 ```bash
 s3get mybucket logs/app.log | grep ERROR
+s3get --etag-file app.log.etag mybucket logs/app.log > app.log
 ```
 
-Download only if it changed since you last saw it, or only if it has not:
+Conditional downloads exit 3, and write nothing, when the condition stops them:
 
 ```bash
-s3get --if-none-match "$etag" mybucket myfile.txt local-file.txt   # 304: exit 0, nothing written
-s3get --if-match "$etag" mybucket myfile.txt local-file.txt        # 412: exit 1
+s3get --if-none-match "$etag" mybucket myfile.txt local-file.txt  # 3 if unchanged: keep what you have
+s3get --if-match "$etag" mybucket myfile.txt local-file.txt       # 3 if it changed since you read it
 ```
 
 The body is checked against the checksum S3 holds as it is written. On a
@@ -113,8 +114,38 @@ Options:
 - `--creds FILE` - Path to credentials file
 - `--no-verify-checksum` - Skip the checksum check
 - `--if-match ETAG` / `--if-none-match ETAG` - Conditional download; quotes on the ETag are optional
+- `--etag-file PATH` - Also write the ETag to a file
 - `--range START-END` - Fetch only a byte range (e.g. `0-499`, `500-`, `-999`)
 - `--http` - Use HTTP instead of HTTPS
+
+Exit status: 0 downloaded, 3 a condition stopped the download, 1 any other failure.
+
+### Scripting with ETags
+
+`s3get` and `s3put` speak the ETag the same way, a bare token on stdout, and both exit 3 when a condition stops them. Two patterns fall out.
+
+Optimistic locking: read, work, write back only if nobody else did, retry on a lost race.
+
+```bash
+etag=$(s3get mybucket config.json work.json) || exit 1
+./do_work work.json new.json
+until new_etag=$(s3put --if-match "$etag" mybucket config.json new.json); do
+    [ $? -eq 3 ] || exit 1                        # a real failure, not a race
+    etag=$(s3get mybucket config.json work.json)  # someone else won; start over
+    ./do_work work.json new.json
+done
+```
+
+Cache refresh, with no state besides the file itself: download only if the object differs from the copy on disk, and work only when it did.
+
+```bash
+if s3get --if-none-match "$(md5 -q config.json)" mybucket config.json config.json; then
+    ./do_work config.json new.json
+    s3put mybucket config.json new.json
+fi
+```
+
+The second pattern relies on the ETag being the body's MD5, which holds for single-part uploads without SSE-KMS or customer keys; everything s3lib writes qualifies. For an object written another way the condition simply never matches, so you download every time and never miss a change.
 
 ### s3put - Upload objects
 

@@ -116,6 +116,12 @@ def ls_main(argv=None) -> None:
                 print(bucket, file=outfile)
 
 
+# Exit statuses shared by the commands. 1 is any failure; 3 says a condition
+# the caller asked for stopped the transfer, so scripts can tell a lost race
+# from an error without parsing stderr.
+EXIT_FAILURE = 1
+EXIT_CONDITION = 3
+
 GET_USAGE = """
 s3get -- Program reads an object in an s3 bucket.
 
@@ -127,16 +133,30 @@ Options:
     --port=<port>           Port to connect to.
     --creds=<creds>         Name of file to find aws access id and secret key.
     --no-verify-checksum    Disable checksum verification
-    --if-match=<etag>       Only download if ETag matches (exit 1 if changed)
-    --if-none-match=<etag>  Skip download if ETag matches (for caching)
+    --if-match=<etag>       Only download if the object's ETag still matches.
+    --if-none-match=<etag>  Only download if the object's ETag differs (refresh).
+    --etag-file=<path>      Also write the object's ETag, unquoted, to this file.
     --range=<range>         Byte range to fetch, e.g. 0-499, 500-, -999
     --http                  Use HTTP instead of HTTPS (useful in VPCs).
+
+With <file> the body is written there and the object's ETag is printed on
+stdout, unquoted, ready for a later --if-match or --if-none-match. Without
+<file> the body itself goes to stdout; use --etag-file to capture the ETag.
+
+Exit status: 0 downloaded; 3 the condition stopped the download and nothing
+was written, because the object has changed (--if-match) or has not
+(--if-none-match); 1 any other failure.
 
 The body is checked against the checksum S3 holds for the object as it is
 written. On a mismatch or a truncated download <file> is removed and the exit
 status is 1; when writing to stdout, whatever was already written stays.
 Byte ranges carry no checksum and are not checked.
 """
+
+
+def _etag_arg(value: str | None) -> str | None:
+    """ETags from the command line may or may not carry their quotes."""
+    return (value or "").strip('"') or None
 
 
 def _parse_range(range_str: str) -> tuple[int | None, int | None]:
@@ -164,9 +184,8 @@ def get_main(argv=None) -> None:
     if args.get("--range"):
         byte_range = _parse_range(args["--range"])
 
-    # ETags from the command line may or may not carry their quotes.
-    if_match = (args.get("--if-match") or "").strip('"') or None
-    if_none_match = (args.get("--if-none-match") or "").strip('"') or None
+    if_match = _etag_arg(args.get("--if-match"))
+    if_none_match = _etag_arg(args.get("--if-none-match"))
 
     # Where the body goes. A Path is written by the library, which removes
     # it again if the download fails verification; stdout is written as is.
@@ -187,19 +206,25 @@ def get_main(argv=None) -> None:
             )
         except (ChecksumMismatch, TruncatedBody) as e:
             print(f"Download failed: {e}", file=sys.stderr)
-            sys.exit(1)
+            sys.exit(EXIT_FAILURE)
         except S3Error as e:
             print(str(e).splitlines()[0], file=sys.stderr)
-            sys.exit(1)
+            sys.exit(EXIT_FAILURE)
 
     if body is None:
         # The library reports both conditional outcomes as None. A 304 carries
         # the object's ETag; a 412 is an error response and does not.
         if "ETag" in headers:
-            print("304 Not Modified - object unchanged", file=sys.stderr)
-            return
-        print("412 Precondition Failed - ETag mismatch", file=sys.stderr)
-        sys.exit(1)
+            print("Not downloaded: object unchanged", file=sys.stderr)
+        else:
+            print("Not downloaded: object has changed", file=sys.stderr)
+        sys.exit(EXIT_CONDITION)
+
+    etag = headers.get("ETag", "").strip('"')
+    if args.get("--etag-file"):
+        Path(args["--etag-file"]).write_text(etag + "\n")
+    if file_path is not None:
+        print(etag)
 
 
 CP_USAGE = """
@@ -280,12 +305,6 @@ def head_main(argv=None) -> None:
                     print(f"{header}: {value}")
 
 
-# Exit statuses shared by the commands. 1 is any failure; 3 says a condition
-# the caller asked for stopped the transfer, so scripts can tell a lost race
-# from an error without parsing stderr.
-EXIT_FAILURE = 1
-EXIT_CONDITION = 3
-
 PUT_USAGE = """
 s3put -- Program puts an object into s3.
 
@@ -327,11 +346,6 @@ def get_input_fd(path: PathLike | None) -> BinaryIO:
         )
     else:
         return open(path, "rb")
-
-
-def _etag_arg(value: str | None) -> str | None:
-    """ETags from the command line may or may not carry their quotes."""
-    return (value or "").strip('"') or None
 
 
 def put_main(argv=None) -> None:
