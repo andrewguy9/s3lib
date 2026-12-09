@@ -573,7 +573,7 @@ def test_put_object2_if_match_returns_none_on_412():
 
 
 def test_put_object_raises_precondition_failed_on_412():
-    """put_object raises PreconditionFailed (not ValueError) when condition fails."""
+    """put_object raises PreconditionFailed, now an S3Error, when condition fails."""
     from unittest import mock
 
     from s3lib import Connection, PreconditionFailed

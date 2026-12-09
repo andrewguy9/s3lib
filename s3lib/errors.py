@@ -62,6 +62,7 @@ class S3Error(ValueError):
 
     str() starts with a one-line summary that ends with both ids, so a log
     line that keeps only the first line still identifies the request.
+    Subclasses may override _describe() to change that first line.
     """
 
     def __init__(
@@ -82,16 +83,21 @@ class S3Error(ValueError):
         self.request_id = request_id or header_rid
         self.headers = headers
         self.body = body
-        summary = f"{status} {reason}"
-        if code:
-            summary += f" {code}"
-        if message:
-            summary += f": {message}"
-        summary += _ids_suffix(self.request_id, self.extended_request_id)
         header_lines = "".join(f"{k}: {v}\n" for k, v in headers.items())
         super().__init__(
-            f"S3 request failed with: {summary}\n{status} {reason}\n{header_lines}\n"
+            f"{self._describe()}\n{status} {reason}\n{header_lines}\n"
             + body.decode("utf-8", errors="replace")
+        )
+
+    def _describe(self) -> str:
+        """The first line of str(): what failed, ending with the request ids."""
+        summary = f"{self.status} {self.reason}"
+        if self.code:
+            summary += f" {self.code}"
+        if self.message:
+            summary += f": {self.message}"
+        return "S3 request failed with: " + summary + _ids_suffix(
+            self.request_id, self.extended_request_id
         )
 
 
@@ -112,7 +118,7 @@ class AccessDenied(S3Error):
     """HTTP 403: the credentials may not do this."""
 
 
-class PreconditionFailed(Exception):
+class PreconditionFailed(S3Error):
     """A conditional request did not hold (HTTP 412 Precondition Failed).
 
     Raised by put_object() when if_none_match=True and the object already
@@ -120,47 +126,54 @@ class PreconditionFailed(Exception):
     when if_match is given and the ETag differs; and by copy_object() when any
     of its source or destination conditions fails.
 
-    status:     412.
+    On top of the S3Error fields:
+
     condition:  The HTTP condition S3 says did not hold, e.g. "If-Match" or
                 "x-amz-copy-source-If-Match", or None if S3 did not say.
-    message:    S3's message, or None.
-    request_id, extended_request_id:
-                S3's ids for this request, as on S3Error.
-    headers:    The response headers.
-    body:       The raw response body.
+    what:       The library's own description of the request that failed,
+                e.g. which ETag no longer matches, or None.
+
+    The first line of str() is ``what`` (when given) followed by S3's
+    condition and the request ids, instead of the generic summary.
     """
 
     def __init__(
         self,
-        what: str,
+        status: int,
+        reason: str,
+        code: str | None,
+        message: str | None,
+        request_id: str | None,
+        headers: dict[str, str],
+        body: bytes,
         *,
-        status: int = 412,
         condition: str | None = None,
-        message: str | None = None,
-        request_id: str | None = None,
-        headers: dict[str, str] | None = None,
-        body: bytes = b"",
+        what: str | None = None,
     ):
-        self.status = status
         self.condition = condition
-        self.message = message
-        self.headers = headers or {}
-        header_rid, self.extended_request_id = request_ids(self.headers)
-        self.request_id = request_id or header_rid
-        self.body = body
-        text = what
-        if condition:
-            text += f"; S3 says {condition} did not hold"
-        text += _ids_suffix(self.request_id, self.extended_request_id)
-        super().__init__(text)
+        self.what = what
+        super().__init__(status, reason, code, message, request_id, headers, body)
+
+    def _describe(self) -> str:
+        if self.what is None:
+            return super()._describe()
+        text = self.what
+        if self.condition:
+            text += f"; S3 says {self.condition} did not hold"
+        return text + _ids_suffix(self.request_id, self.extended_request_id)
 
 
 _BY_CODE: dict[str, type[S3Error]] = {
     "NoSuchKey": NoSuchKey,
     "NoSuchBucket": NoSuchBucket,
     "AccessDenied": AccessDenied,
+    "PreconditionFailed": PreconditionFailed,
 }
-_BY_STATUS: dict[int, type[S3Error]] = {404: NotFound, 403: AccessDenied}
+_BY_STATUS: dict[int, type[S3Error]] = {
+    404: NotFound,
+    403: AccessDenied,
+    412: PreconditionFailed,
+}
 
 
 def _text(root, tag: str) -> str | None:
@@ -190,9 +203,10 @@ def s3_error_from_response(resp: HTTPResponse, body: bytes) -> S3Error:
     f = _parse_error_body(body)
     code = f["Code"]
     cls = _BY_CODE.get(code or "") or _BY_STATUS.get(resp.status, S3Error)
-    return cls(
-        resp.status, resp.reason, code, f["Message"], f["RequestId"], dict(resp.getheaders()), body
-    )
+    args = (resp.status, resp.reason, code, f["Message"], f["RequestId"], dict(resp.getheaders()), body)
+    if cls is PreconditionFailed:
+        return PreconditionFailed(*args, condition=f["Condition"])
+    return cls(*args)
 
 
 def precondition_failed_from_response(
@@ -205,11 +219,13 @@ def precondition_failed_from_response(
     appended to it."""
     f = _parse_error_body(body)
     return PreconditionFailed(
-        what,
-        status=resp.status,
+        resp.status,
+        resp.reason,
+        f["Code"] or "PreconditionFailed",
+        f["Message"],
+        f["RequestId"],
+        dict(resp.getheaders()),
+        body,
         condition=f["Condition"],
-        message=f["Message"],
-        request_id=f["RequestId"],
-        headers=dict(resp.getheaders()),
-        body=body,
+        what=what,
     )

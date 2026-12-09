@@ -110,20 +110,31 @@ def test_precondition_failed_carries_condition_and_request_ids():
         resp, PRECONDITION, "Precondition failed: ETag of 'k' no longer matches 'abc'"
     )
     assert type(e) is s3lib.PreconditionFailed
-    assert not isinstance(e, ValueError)  # unchanged: a separate class from S3Error
-    assert (e.status, e.condition) == (412, "If-Match")
+    assert isinstance(e, s3lib.S3Error) and isinstance(e, ValueError)
+    assert (e.status, e.reason, e.code, e.condition) == (412, "Precondition Failed", "PreconditionFailed", "If-Match")
+    assert e.what == "Precondition failed: ETag of 'k' no longer matches 'abc'"
     assert e.message == "At least one of the pre-conditions you specified did not hold"
     assert (e.request_id, e.extended_request_id) == ("K1GBKSTT1PRYNY4E", "jcRE68ZJ")
     assert e.body == PRECONDITION
-    assert str(e) == (
+    first, rest = str(e).split("\n", 1)
+    assert first == (
         "Precondition failed: ETag of 'k' no longer matches 'abc'; S3 says If-Match did not hold "
         "(request id K1GBKSTT1PRYNY4E, x-amz-id-2 jcRE68ZJ)"
     )
+    assert "<Condition>If-Match</Condition>" in rest  # the usual dump follows
+
+
+def test_a_412_through_the_generic_path_is_also_a_precondition_failed():
+    e = s3_error_from_response(_resp(412, "Precondition Failed", PRECONDITION), PRECONDITION)
+    assert type(e) is s3lib.PreconditionFailed
+    assert (e.condition, e.what) == ("If-Match", None)
+    assert str(e).startswith("S3 request failed with: 412 Precondition Failed PreconditionFailed: At least one")
 
 
 def test_precondition_failed_without_a_body_keeps_the_plain_message():
     e = precondition_failed_from_response(_resp(412, "Precondition Failed"), b"", "what")
-    assert str(e) == "what"
+    assert str(e).split("\n", 1)[0] == "what"
+    assert e.code == "PreconditionFailed"
     assert (e.condition, e.message, e.request_id, e.extended_request_id) == (None, None, None, None)
 
 

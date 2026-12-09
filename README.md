@@ -538,6 +538,7 @@ A failed S3 request raises `s3lib.S3Error`, which carries `status`, `reason`, S3
 | `NoSuchBucket` | the bucket does not exist (404) |
 | `NotFound` | base of the two above; a HEAD 404 raises this, since HEAD responses have no body to say which |
 | `AccessDenied` | the credentials may not do this (403) |
+| `PreconditionFailed` | a conditional put, copy or delete did not hold (412); `.condition` names the header S3 says failed |
 | `S3Error` | anything else; check `.code` |
 
 `S3Error` subclasses `ValueError`, which is what every failure used to raise, so existing `except ValueError` handlers keep working.
@@ -552,9 +553,9 @@ with Connection(access_id, secret) as s3:
         text = None
 ```
 
-Separate from `S3Error`: `PreconditionFailed` when a conditional put, copy or delete does not hold, `ChecksumMismatch` when a downloaded body does not match S3's checksum, and `ConnectionLifecycleError` for misuse of the connection. `PreconditionFailed` carries `condition`, the header S3 says did not hold, plus the same `request_id`, `extended_request_id`, `headers` and `body` fields.
+Separate from `S3Error`: `ChecksumMismatch` when a downloaded body does not match S3's checksum, and `ConnectionLifecycleError` for misuse of the connection. Neither is an S3 response.
 
-**Request ids.** S3 stamps every response with `x-amz-request-id` and `x-amz-id-2`; AWS support asks for the pair when investigating a request. Both errors expose them as `request_id` and `extended_request_id` and put them at the end of the first line of `str(error)`. On a successful `get_object2` or `head_object` they are in the returned headers; `s3lib.request_ids(headers)` pulls the pair out. Debug logging (`S3LIB_DEBUG=1`) prints them for every request.
+**Request ids.** S3 stamps every response with `x-amz-request-id` and `x-amz-id-2`; AWS support asks for the pair when investigating a request. Every `S3Error` exposes them as `request_id` and `extended_request_id` and puts them at the end of the first line of `str(error)`. On a successful `get_object2` or `head_object` they are in the returned headers; `s3lib.request_ids(headers)` pulls the pair out. Debug logging (`S3LIB_DEBUG=1`) prints them for every request.
 
 ### Connection Options
 
