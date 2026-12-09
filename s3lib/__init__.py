@@ -889,7 +889,7 @@ class Connection:
         # Determine content-length
         if isinstance(content, bytes):
             content_length = len(content)
-        elif isinstance(content, SeekTell):
+        elif isinstance(content, SeekTell) and _can_tell(content):
             # Seekable stream (e.g. BytesIO, open file) — measure without reading
             pos = content.tell()
             content.seek(0, 2)  # seek to end
@@ -1477,6 +1477,15 @@ def sign_content(content: bytes | str) -> str:
 ###############################
 # Content Preparation         #
 ###############################
+
+
+def _can_tell(stream: SeekTell) -> bool:
+    """True if tell() works. Pipes and sockets have seek/tell but raise."""
+    try:
+        stream.tell()
+    except OSError:
+        return False
+    return True
 
 
 def _content_type_charset(content_type: str) -> str | None:
