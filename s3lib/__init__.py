@@ -1506,7 +1506,9 @@ def _prepare_content(
     ``charset`` states what encoding the payload bytes are in. For str it is
     also what we encode with, once, here, so content-length, the checksums and
     the wire body all see the same bytes. S3 stores bytes; the charset is
-    metadata about them.
+    metadata about them. The charset may come from the ``charset`` argument, a
+    text file's own encoding, or the charset parameter of a caller-supplied
+    Content-Type; any two of these that are both present must agree.
 
     A text-mode file (``open(path, "r")``, ``sys.stdin``) is replaced by its
     underlying binary buffer so the bytes on disk are streamed unchanged at
@@ -1547,20 +1549,20 @@ def _prepare_content(
     elif isinstance(data, io.TextIOBase):
         data = data.read()  # in-memory text (StringIO): no bytes exist yet
 
+    content_type = next(
+        (v for k, v in headers.items() if k.lower() == "content-type"), None
+    )
+    declared = _content_type_charset(content_type) if content_type else None
     if charset is not None:
         codecs.lookup(charset)  # fail fast on an unknown charset
-        content_type_key = next(
-            (k for k in headers if k.lower() == "content-type"), None
-        )
-        if content_type_key is None:
+        if declared is not None and not _same_charset(declared, charset):
+            raise ValueError(
+                f"charset {charset!r} disagrees with Content-Type {content_type!r}"
+            )
+        if content_type is None:
             headers["Content-Type"] = f"text/plain; charset={charset}"
-        else:
-            declared = _content_type_charset(headers[content_type_key])
-            if declared is not None and not _same_charset(declared, charset):
-                raise ValueError(
-                    f"charset {charset!r} disagrees with Content-Type "
-                    f"{headers[content_type_key]!r}"
-                )
+    elif declared is not None:
+        charset = declared  # the caller's Content-Type told us the encoding
     if isinstance(data, str):
         if charset is None:
             raise TypeError(

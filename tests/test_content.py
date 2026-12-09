@@ -174,3 +174,19 @@ def test_put_text_file_round_trips_exact_bytes(tmp_path):
             assert headers.get("Content-Type") == "text/plain; charset=utf-8"
         finally:
             conn.delete_object(BUCKET, key)
+
+
+# --- Content-Type charset as a source --------------------------------------------
+
+
+def test_str_uses_charset_from_caller_content_type():
+    headers = {"Content-Type": "text/html; charset=latin-1"}
+    assert _prepare_content("café", None, headers) == b"caf\xe9"
+    assert headers == {"Content-Type": "text/html; charset=latin-1"}
+
+
+def test_text_file_encoding_must_agree_with_caller_content_type(tmp_path):
+    path = _write(tmp_path, "a.txt", b"hi")
+    with open(path, "r", encoding="utf-8") as f:
+        with pytest.raises(ValueError, match="disagrees"):
+            _prepare_content(f, None, {"Content-Type": "text/plain; charset=latin-1"})
