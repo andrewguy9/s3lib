@@ -25,7 +25,7 @@ from tempfile import TemporaryFile
 from stat import S_ISREG, ST_SIZE
 from sys import stderr
 from time import time
-from typing import IO, TypedDict, cast, overload
+from typing import IO, NamedTuple, TypedDict, cast, overload
 from urllib.parse import quote
 from xml.etree.ElementTree import Element, SubElement, tostring
 from xml.etree.ElementTree import fromstring as parse
@@ -64,6 +64,21 @@ class PutResult(TypedDict):
     etag: str
     version_id: str | None
     checksum: str | None
+
+
+class DeleteOutcome(NamedTuple):
+    """One key's result from delete_objects2().
+
+    key:     The key, as given.
+    deleted: True if S3 reports it gone (whether or not it existed).
+    code:    S3's error code when not deleted, e.g. "AccessDenied"; else None.
+    message: S3's error message when not deleted; else None.
+    """
+
+    key: str
+    deleted: bool
+    code: str | None
+    message: str | None
 
 
 class ConnectionLifecycleError(Exception):
@@ -683,10 +698,38 @@ class Connection:
         batches already yielded were deleted. ``batch_size`` may not exceed
         1000, the S3 limit per request.
         """
+        for outcome in self.delete_objects2(bucket, keys, batch_size=batch_size, quiet=quiet):
+            yield (outcome.key, "Deleted" if outcome.deleted else "Error")
+
+    def delete_objects2(
+        self,
+        bucket: str,
+        keys: Iterable[str],
+        *,
+        batch_size: int = 1000,
+        quiet: bool = False,
+    ) -> Generator[DeleteOutcome, None, None]:
+        """Delete keys from bucket in batches, yielding a DeleteOutcome per key.
+
+        Like delete_objects() this is a lazy generator: nothing is sent until
+        it is iterated, keys are consumed one batch at a time, and ``keys`` may
+        be unbounded. Unlike delete_objects() a per-key failure carries S3's
+        error code and message.
+
+        A key that did not exist is ``deleted`` like any other (S3 deletes are
+        idempotent). With ``quiet=True`` S3 omits the deleted entries and only
+        failures are yielded. A batch that fails as a whole raises ValueError
+        from the iteration; batches already yielded were deleted.
+        ``batch_size`` may not exceed 1000, the S3 limit per request.
+
+        Example:
+            for o in conn.delete_objects2(bucket, keys):
+                if not o.deleted:
+                    log.error("%s: %s %s", o.key, o.code, o.message)
+        """
         for batch in batchify(batch_size, keys):
             xml = self._s3_delete_bulk_request(bucket, batch, quiet)
-            results = _parse_delete_bulk_response(xml)
-            yield from results
+            yield from _parse_delete_bulk_outcomes(xml)
 
     def copy_object(
         self,
@@ -2305,19 +2348,31 @@ def _tag_normalize(name: str) -> str:
         return name
 
 
-def _parse_delete_bulk_response(xml: bytes) -> Generator[tuple[str, str], None, None]:
-    actions = parse(xml)
-    for action in actions:
-        if action is None:
-            raise ValueError("Action element is None")
+def _parse_delete_bulk_outcomes(xml: bytes) -> Generator[DeleteOutcome, None, None]:
+    """Yield a DeleteOutcome per <Deleted> or <Error> element of a DeleteResult."""
+    for action in parse(xml):
         key_elem = action.find(KEY_PATH)
-        if key_elem is None:
-            raise ValueError("Key element is None")
-        key_text = key_elem.text
-        if key_text is None:
-            raise ValueError("Key element text is None")
+        if key_elem is None or key_elem.text is None:
+            raise ValueError("DeleteResult entry without a Key")
         tag = _tag_normalize(action.tag)
-        yield (key_text, tag)
+        if tag == "Deleted":
+            yield DeleteOutcome(key_elem.text, True, None, None)
+        elif tag == "Error":
+            code = action.find(f"{{{API_VERSION}}}Code")
+            message = action.find(f"{{{API_VERSION}}}Message")
+            yield DeleteOutcome(
+                key_elem.text,
+                False,
+                code.text if code is not None else None,
+                message.text if message is not None else None,
+            )
+        else:
+            raise ValueError(f"Unexpected DeleteResult entry: {tag}")
+
+
+def _parse_delete_bulk_response(xml: bytes) -> Generator[tuple[str, str], None, None]:
+    for o in _parse_delete_bulk_outcomes(xml):
+        yield (o.key, "Deleted" if o.deleted else "Error")
 
 
 def _calculate_query_arg_str(args: dict[str, str | None]) -> str:

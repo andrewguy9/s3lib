@@ -110,6 +110,53 @@ def test_delete_objects_failed_batch_raises_after_earlier_batches():
         next(gen)
 
 
+# --- delete_objects2 ------------------------------------------------------------
+
+
+def test_outcomes_carry_error_code_and_message():
+    from s3lib import DeleteOutcome, _parse_delete_bulk_outcomes
+
+    xml = _bulk_response(_deleted("a"), _error("b", "AccessDenied", "Access Denied"))
+    assert list(_parse_delete_bulk_outcomes(xml)) == [
+        DeleteOutcome("a", True, None, None),
+        DeleteOutcome("b", False, "AccessDenied", "Access Denied"),
+    ]
+
+
+def test_outcome_unpacks_and_has_named_fields():
+    from s3lib import DeleteOutcome
+
+    o = DeleteOutcome("k", False, "InternalError", "We encountered an internal error")
+    key, deleted, code, message = o
+    assert (key, deleted, code, message) == (o.key, o.deleted, o.code, o.message)
+
+
+def test_parse_rejects_unknown_entry():
+    from s3lib import _parse_delete_bulk_outcomes
+
+    with pytest.raises(ValueError, match="Unexpected"):
+        list(_parse_delete_bulk_outcomes(_bulk_response("<Other><Key>k</Key></Other>")))
+
+
+def test_delete_objects2_is_lazy_and_batches_like_delete_objects():
+    body = _bulk_response(_deleted("k1"), _error("k2", "AccessDenied", "Access Denied"))
+    conn, calls = _conn_with_fake_request(status=200, body=body)
+    gen = conn.delete_objects2("b", ["k1", "k2", "k3"], batch_size=2)
+    assert calls == []
+    outcomes = list(gen)
+    assert len(calls) == 2
+    assert [(o.key, o.deleted, o.code) for o in outcomes] == [
+        ("k1", True, None), ("k2", False, "AccessDenied"),
+        ("k1", True, None), ("k2", False, "AccessDenied"),
+    ]
+
+
+def test_delete_objects_is_built_on_delete_objects2():
+    body = _bulk_response(_deleted("k1"), _error("k2", "AccessDenied", "Access Denied"))
+    conn, _ = _conn_with_fake_request(status=200, body=body)
+    assert list(conn.delete_objects("b", ["k1", "k2"])) == [("k1", "Deleted"), ("k2", "Error")]
+
+
 # --- against S3 -----------------------------------------------------------------
 
 
@@ -133,3 +180,9 @@ def test_s3_delete_is_idempotent():
         # S3 does not promise the order of entries in the response.
         assert results == {("test_delete_b", "Deleted"), ("test_delete_never", "Deleted")}
         assert list(conn.delete_objects(BUCKET, ["test_delete_never"], quiet=True)) == []
+        conn.put_object2(BUCKET, "test_delete_c", b"c")
+        outcomes = set(conn.delete_objects2(BUCKET, ["test_delete_c", "test_delete_never"]))
+        assert outcomes == {
+            s3lib.DeleteOutcome("test_delete_c", True, None, None),
+            s3lib.DeleteOutcome("test_delete_never", True, None, None),
+        }

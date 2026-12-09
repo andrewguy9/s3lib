@@ -509,6 +509,11 @@ with Connection(access_id, secret) as s3:
     # result is "Deleted" or "Error"; keys that did not exist are "Deleted" too.
     for key, result in s3.delete_objects("mybucket", ["a.txt", "b.txt"]):
         print(key, result)
+
+    # Bulk delete with the reason for each failure (same laziness, richer items)
+    for o in s3.delete_objects2("mybucket", ["a.txt", "b.txt"]):
+        if not o.deleted:
+            print(o.key, o.code, o.message)  # e.g. a.txt AccessDenied Access Denied
 ```
 
 ### Connection Options
