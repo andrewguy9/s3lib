@@ -16,7 +16,7 @@ from http.client import (
 )
 from logging import DEBUG, getLogger
 from logging import basicConfig as logging_basicConfig
-from os import environ, fstat
+from os import PathLike, environ, fstat
 from tempfile import TemporaryFile
 from stat import S_ISREG, ST_SIZE
 from sys import stderr
@@ -602,7 +602,8 @@ class Connection:
         Args:
             bucket: S3 bucket name
             key: Object key
-            data: Data to upload (str, bytes, or file object)
+            data: Data to upload: bytes, a binary stream, a pathlib.Path (opened
+                and closed for you), or text (str or text-mode file; see charset)
             sha256_hint: Pre-calculated SHA256 digest as bytes to skip recalculation
             checksum_algorithm: 'SHA256', 'SHA1', 'MD5', or None. Defaults to 'SHA256'
                                 for str/bytes data.
@@ -859,6 +860,47 @@ class Connection:
             ValueError: If checksum calculation requested but not possible for streaming data
         """
         headers: dict[str, str] = dict(extra_headers) if extra_headers else {}
+
+        # A Path is ours to open and close; a str is text, never a path.
+        opened: IO[bytes] | None = None
+        if isinstance(data, PathLike):
+            opened = open(data, "rb")
+            data = opened
+        try:
+            return self._s3_put_content(
+                bucket,
+                key,
+                data,
+                headers,
+                sha256_hint,
+                checksum_algorithm,
+                if_none_match,
+                if_match,
+                md5_hint,
+                charset,
+                size,
+                retries,
+            )
+        finally:
+            if opened is not None:
+                opened.close()
+
+    def _s3_put_content(
+        self,
+        bucket: str,
+        key: str,
+        data: CONTENT,
+        headers: dict[str, str],
+        sha256_hint: bytes | None,
+        checksum_algorithm: str | None,
+        if_none_match: bool,
+        if_match: str | None,
+        md5_hint: bytes | None,
+        charset: str | None,
+        size: int | None,
+        retries: int | None,
+    ) -> tuple[int, list]:
+        """Middle of _s3_put_request: coerce text, measure or spool, then send."""
         content: WIRE_CONTENT = _prepare_content(data, charset, headers)
 
         # S3 needs Content-Length up front and a retry needs to re-send the
@@ -1649,6 +1691,8 @@ def _prepare_content(
         ValueError: charset disagrees with the caller's Content-Type or with a
             text file's own encoding; or a text file has already been read from.
     """
+    if isinstance(data, PathLike):
+        raise TypeError("Path must be opened before _prepare_content")
     if isinstance(data, io.TextIOWrapper):
         try:
             consumed = data.tell() != 0

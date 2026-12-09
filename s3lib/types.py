@@ -1,3 +1,4 @@
+from os import PathLike
 from typing import Literal, Protocol, runtime_checkable
 
 HTTP_METHOD = Literal["GET", "PUT", "DELETE", "HEAD", "POST"]
@@ -26,8 +27,9 @@ class HasFileno(Readable, Protocol):
 
 
 # What callers may hand to put_object: text is accepted and coerced at the top
-# of the put path by _prepare_content.
-CONTENT = str | bytes | Readable
+# of the put path by _prepare_content; a Path is opened 'rb' and closed for
+# the caller. A plain str is always text, never a path.
+CONTENT = str | bytes | Readable | PathLike[str]
 
 # What travels below _prepare_content: bytes already in memory, or a binary
 # stream. No text, so no encoding decisions are made down there.

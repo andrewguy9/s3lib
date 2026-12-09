@@ -28,7 +28,7 @@ ENCODINGS = {
     "ascii": "plain text\r\n",
 }
 TEXT_HANDLES = ("str", "stringio", "r_file")
-BINARY_HANDLES = ("bytes", "bytesio", "rb_file")
+BINARY_HANDLES = ("bytes", "bytesio", "rb_file", "path")
 HANDLES = BINARY_HANDLES + TEXT_HANDLES
 IN_MEMORY = {"bytes", "str", "stringio"}
 CONTENT_TYPES = (None, "text/plain", "application/octet-stream", "with-charset")
@@ -101,6 +101,8 @@ def make_handle(kind, text, enc, tmp_path):
         return io.StringIO(text)
     path = tmp_path / f"payload.{enc}"
     path.write_bytes(raw)
+    if kind == "path":
+        return path
     if kind == "rb_file":
         return open(path, "rb")
     if kind == "r_file":
@@ -243,7 +245,7 @@ def _get(conn, key):
     return stream.read(), headers.get("Content-Type")
 
 
-@pytest.mark.parametrize("kind", ("bytes", "str", "r_file"))
+@pytest.mark.parametrize("kind", ("bytes", "str", "r_file", "path"))
 @pytest.mark.parametrize("enc", ENCODINGS)
 def test_s3_round_trip_matrix(enc, kind, tmp_path):
     access_id, secret_key = _creds()
@@ -379,3 +381,25 @@ def test_s3_pipe_with_size_round_trips():
             assert _get(conn, key) == (raw, "binary/octet-stream")
         finally:
             conn.delete_object(BUCKET, key)
+
+
+# --- Path ----------------------------------------------------------------------------
+
+
+def test_wire_path_is_opened_and_closed_for_the_caller(tmp_path):
+    raw = ENCODINGS["utf-8"].encode("utf-8")
+    path = tmp_path / "blob.bin"
+    path.write_bytes(raw)
+    fds_before = len(os.listdir("/dev/fd"))
+    req, body = wire_put2(path)
+    assert body == raw
+    assert req["content-length"] == str(len(raw))
+    assert req.get("content-type") is None
+    assert len(os.listdir("/dev/fd")) == fds_before
+
+
+def test_str_is_text_not_a_path(tmp_path):
+    path = tmp_path / "blob.bin"
+    path.write_bytes(b"file contents")
+    req, body = wire_put2(str(path), charset="utf-8")
+    assert body == str(path).encode("utf-8")
