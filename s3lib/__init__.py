@@ -1,4 +1,5 @@
 import codecs
+import io
 import ssl
 from binascii import b2a_base64
 from collections.abc import Generator, Iterable
@@ -1511,6 +1512,13 @@ def _prepare_content(
     the wire body all see the same bytes. S3 stores bytes; the charset is
     metadata about them.
 
+    A text-mode file (``open(path, "r")``, ``sys.stdin``) is replaced by its
+    underlying binary buffer so the bytes on disk are streamed unchanged at
+    O(1) memory; its ``encoding`` supplies the charset. We never transcode a
+    stream: re-encoding decoded text does not reproduce the file (newline
+    translation, BOM handling) and would need a full pass to learn the length.
+    A text stream with no buffer (``StringIO``) is treated like str.
+
     Content-Type handling:
       - A caller-supplied Content-Type is sent verbatim. If it names a charset
         that disagrees with ``charset``, raise ValueError.
@@ -1520,8 +1528,29 @@ def _prepare_content(
     Raises:
         TypeError: str content with no charset (we cannot produce bytes).
         LookupError: charset is not a known codec.
-        ValueError: charset disagrees with the caller's Content-Type.
+        ValueError: charset disagrees with the caller's Content-Type or with a
+            text file's own encoding; or a text file has already been read from.
     """
+    if isinstance(data, io.TextIOWrapper):
+        try:
+            consumed = data.tell() != 0
+        except OSError:
+            consumed = False  # unseekable (pipe): cannot check, assume fresh
+        if consumed:
+            raise ValueError(
+                "text-mode file has already been read from; seek(0) first "
+                "or open it with 'rb'"
+            )
+        if charset is not None and not _same_charset(charset, data.encoding):
+            raise ValueError(
+                f"charset {charset!r} disagrees with the file's encoding "
+                f"{data.encoding!r}"
+            )
+        charset = data.encoding
+        data = data.buffer
+    elif isinstance(data, io.TextIOBase):
+        data = data.read()  # in-memory text (StringIO): no bytes exist yet
+
     if charset is not None:
         codecs.lookup(charset)  # fail fast on an unknown charset
         content_type_key = next(
