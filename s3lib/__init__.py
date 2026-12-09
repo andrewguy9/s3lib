@@ -524,7 +524,9 @@ class Connection:
         Args:
             bucket: S3 bucket name
             key: Object key
-            data: Data to upload (str, bytes, or file object)
+            data: Data to upload: bytes, a binary stream (sent from its current
+                position), a pathlib.Path, text (str or text-mode file; see
+                charset), or an unmeasurable stream, which is spooled to disk
             headers: Optional dict of additional headers
             sha256_hint: Pre-calculated SHA256 digest as bytes (32 bytes) to skip recalculation.
                          Used for signature authentication and reused for integrity if

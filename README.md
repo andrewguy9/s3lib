@@ -342,19 +342,54 @@ with Connection(access_id, secret) as s3:
 | `version_id` | `str \| None`  | Version ID if bucket versioning is enabled              |
 | `checksum`   | `str \| None`  | Server-confirmed checksum if one was requested          |
 
+**What `data` can be, and what gets stored.** S3 stores bytes; s3lib never
+changes them and never guesses an encoding.
+
+| You pass | What is sent | Notes |
+|---|---|---|
+| `bytes` | as-is | SHA-256 checksum added by default |
+| binary stream (`open(p, "rb")`, `BytesIO`) | from its current position | retries re-send the same bytes |
+| `pathlib.Path` | the file's bytes | opened `"rb"` and closed for you; a plain `str` is never a path |
+| pipe, socket, or any object with only `read()` | spooled to a temp file, then sent | O(1) memory, hashed on the way through, retried like a file. Or pass `size=` and `retries=0` to stream it directly, once |
+| `str` or `StringIO` | encoded with `charset` | `charset` is required, from `charset=` or a `Content-Type` charset |
+| text-mode file (`open(p, "r")`) | the bytes on disk, untouched | its `encoding` supplies the charset; it must not have been read from yet |
+
+**Content-Type.** None is sent unless you ask, so S3 records `binary/octet-stream`.
+Pass `content_type="audio/mpeg"` to set one verbatim, or
+`content_type=s3lib.guess_content_type` to infer it from the key's extension.
+When a charset is known and no Content-Type was given, `text/plain; charset=X`
+is sent. A caller-supplied Content-Type is never modified; if it names a charset
+that disagrees with `charset=` or the file's encoding, `ValueError` is raised.
+
 ```python
+import sys
+from pathlib import Path
+from s3lib import Connection, guess_content_type
+
 with Connection(access_id, secret) as s3:
     # Upload bytes
     result = s3.put_object2("mybucket", "file.txt", b"Hello World")
     print(result['etag'])
 
     # Upload text: charset is required so s3lib can encode it, and is recorded
-    # as "text/plain; charset=utf-8" unless you pass your own Content-Type.
+    # as "text/plain; charset=utf-8" unless you pass your own content_type.
     result = s3.put_object2("mybucket", "notes.txt", "Hello World", charset="utf-8")
 
-    # Upload from an open file or BytesIO
+    # Upload a file by path, inferring Content-Type from the key (image/png)
+    result = s3.put_object2("mybucket", "pic.png", Path("local.png"),
+                            content_type=guess_content_type)
+
+    # Upload from an open file or BytesIO, from its current position
     with open("local.bin", "rb") as f:
         result = s3.put_object2("mybucket", "remote.bin", f)
+
+    # Upload from a pipe: spooled to disk and hashed, so retries still work
+    result = s3.put_object2("mybucket", "stream.bin", sys.stdin.buffer)
+
+    # Or stream a pipe straight through when you know its length. Nothing can
+    # be re-sent, so you must also accept a single attempt.
+    result = s3.put_object2("mybucket", "stream.bin", sys.stdin.buffer,
+                            size=n, retries=0)
 
     # Create-only — None means the object already existed, upload was skipped
     result = s3.put_object2("mybucket", "file.txt", b"data", if_none_match=True)
