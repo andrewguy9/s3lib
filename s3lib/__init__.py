@@ -1,3 +1,4 @@
+import codecs
 import ssl
 from binascii import b2a_base64
 from collections.abc import Generator, Iterable
@@ -499,7 +500,6 @@ class Connection:
         )
         return (status, resp_headers)
 
-    # TODO we need to add a type annotation for data.
     def put_object(
         self,
         bucket: str,
@@ -510,6 +510,7 @@ class Connection:
         checksum_algorithm: str | None = None,
         if_none_match: bool = False,
         if_match: str | None = None,
+        charset: str | None = None,
     ):
         """
         Push object from local to bucket with optional integrity and conditional checks.
@@ -526,6 +527,9 @@ class Connection:
                                Default is 'SHA256' for str/bytes data. Set to None to disable.
             if_none_match: If True, upload only succeeds if object doesn't exist (create-only).
             if_match: ETag string (without quotes) for optimistic concurrency control.
+            charset: Encoding of the payload. Required for str data, which is
+                encoded with it before sending. Recorded as the Content-Type
+                charset when no Content-Type header is supplied.
                       Example: 'abc123def456'
 
         Returns:
@@ -566,6 +570,7 @@ class Connection:
             if_none_match=if_none_match,
             if_match=if_match,
             extra_headers=headers,
+            charset=charset,
         )
 
     def put_object2(
@@ -577,6 +582,7 @@ class Connection:
         checksum_algorithm: str | None = None,
         if_none_match: bool = False,
         if_match: str | None = None,
+        charset: str | None = None,
     ) -> "PutResult | None":
         """
         Upload an object, returning a PutResult with fields useful for consistency checks.
@@ -594,6 +600,9 @@ class Connection:
                                 for str/bytes data.
             if_none_match: If True, only upload if object does not already exist
             if_match: ETag (without quotes) — only upload if current ETag matches
+            charset: Encoding of the payload. Required for str data, which is
+                encoded with it before sending. Recorded as the Content-Type
+                charset when no Content-Type header is supplied.
 
         Returns:
             PutResult with:
@@ -637,6 +646,7 @@ class Connection:
                 checksum_algorithm=checksum_algorithm,
                 if_none_match=if_none_match,
                 if_match=if_match,
+                charset=charset,
             )
         except PreconditionFailed:
             return None
@@ -818,6 +828,7 @@ class Connection:
         if_match: str | None = None,
         extra_headers: dict[str, str] | None = None,
         md5_hint=None,
+        charset: str | None = None,
     ) -> tuple[int, list]:
         """
         Execute a PUT request against S3, handling all header construction and
@@ -830,6 +841,7 @@ class Connection:
             ValueError: If checksum calculation requested but not possible for streaming data
         """
         headers: dict[str, str] = dict(extra_headers) if extra_headers else {}
+        data = _prepare_content(data, charset, headers)
 
         # Determine which checksum algorithm to use.
         # Default to SHA256 for str/bytes — best effort, no error if not possible.
@@ -1463,6 +1475,74 @@ def sign_content(content: bytes | str) -> str:
     if isinstance(content, str):
         content = content.encode("utf-8")
     return b2a_base64(md5(content).digest()).strip().decode("ascii")
+
+
+###############################
+# Content Preparation         #
+###############################
+
+
+def _content_type_charset(content_type: str) -> str | None:
+    """Return the charset parameter of a Content-Type value, or None."""
+    for param in content_type.split(";")[1:]:
+        name, _, value = param.strip().partition("=")
+        if name.strip().lower() == "charset":
+            return value.strip().strip('"') or None
+    return None
+
+
+def _same_charset(a: str, b: str) -> bool:
+    """True if two charset names refer to the same codec (utf8 == UTF-8)."""
+    try:
+        return codecs.lookup(a).name == codecs.lookup(b).name
+    except LookupError:
+        return a.lower() == b.lower()
+
+
+def _prepare_content(
+    data: CONTENT, charset: str | None, headers: dict[str, str]
+) -> CONTENT:
+    """
+    Coerce text content to bytes and record its charset, without rewriting
+    any header the caller supplied.
+
+    ``charset`` states what encoding the payload bytes are in. For str it is
+    also what we encode with, once, here, so content-length, the checksums and
+    the wire body all see the same bytes. S3 stores bytes; the charset is
+    metadata about them.
+
+    Content-Type handling:
+      - A caller-supplied Content-Type is sent verbatim. If it names a charset
+        that disagrees with ``charset``, raise ValueError.
+      - No Content-Type and a known charset: send ``text/plain; charset=X``.
+      - Nothing known: send no Content-Type and let S3 apply its default.
+
+    Raises:
+        TypeError: str content with no charset (we cannot produce bytes).
+        LookupError: charset is not a known codec.
+        ValueError: charset disagrees with the caller's Content-Type.
+    """
+    if charset is not None:
+        codecs.lookup(charset)  # fail fast on an unknown charset
+        content_type_key = next(
+            (k for k in headers if k.lower() == "content-type"), None
+        )
+        if content_type_key is None:
+            headers["Content-Type"] = f"text/plain; charset={charset}"
+        else:
+            declared = _content_type_charset(headers[content_type_key])
+            if declared is not None and not _same_charset(declared, charset):
+                raise ValueError(
+                    f"charset {charset!r} disagrees with Content-Type "
+                    f"{headers[content_type_key]!r}"
+                )
+    if isinstance(data, str):
+        if charset is None:
+            raise TypeError(
+                "str content requires charset= so it can be encoded to bytes"
+            )
+        return data.encode(charset)
+    return data
 
 
 ###############################

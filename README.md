@@ -348,6 +348,10 @@ with Connection(access_id, secret) as s3:
     result = s3.put_object2("mybucket", "file.txt", b"Hello World")
     print(result['etag'])
 
+    # Upload text: charset is required so s3lib can encode it, and is recorded
+    # as "text/plain; charset=utf-8" unless you pass your own Content-Type.
+    result = s3.put_object2("mybucket", "notes.txt", "Hello World", charset="utf-8")
+
     # Upload from an open file or BytesIO
     with open("local.bin", "rb") as f:
         result = s3.put_object2("mybucket", "remote.bin", f)
