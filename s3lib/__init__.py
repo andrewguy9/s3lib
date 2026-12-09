@@ -105,7 +105,8 @@ class PreconditionFailed(Exception):
     """Raised when a conditional request fails (HTTP 412 Precondition Failed).
 
     This is raised by put_object() when if_none_match=True and the object
-    already exists, or when if_match is provided and the ETag doesn't match.
+    already exists, or when if_match is provided and the ETag doesn't match,
+    and by delete_object() when if_match is provided and the ETag doesn't match.
     """
 
 
@@ -666,17 +667,25 @@ class Connection:
         _status, headers = self._s3_head_request(bucket, key)
         return headers
 
-    def delete_object(self, bucket: str, key: str) -> tuple[int, list[tuple[str, str]]]:
+    def delete_object(
+        self, bucket: str, key: str, if_match: str | None = None
+    ) -> tuple[int, list[tuple[str, str]]]:
         """Delete key from bucket.
 
-        S3 deletes are idempotent: a key that does not exist is reported
-        exactly like one that did, so this cannot tell you whether anything
-        was there. The status is 204 whenever the call returns; any other
-        response raises ValueError.
+        Without ``if_match``, S3 deletes are idempotent: a key that does not
+        exist is reported exactly like one that did, so this cannot tell you
+        whether anything was there. The status is 204 whenever the call
+        returns; any other response raises ValueError.
+
+        With ``if_match`` (an ETag without quotes), the delete only happens if
+        the object's current ETag matches, and the answer changes: you asked
+        "is it still what I saw?", so a mismatch raises PreconditionFailed
+        with the object kept, and a key that is no longer there raises
+        ValueError (S3's 404 NoSuchKey) instead of succeeding silently.
 
         Returns (status, headers) where headers is a list of (name, value) pairs.
         """
-        status, headers = self._s3_delete_request(bucket, key)
+        status, headers = self._s3_delete_request(bucket, key, if_match)
         return (status, headers)
 
     def delete_objects(
@@ -704,7 +713,7 @@ class Connection:
     def delete_objects2(
         self,
         bucket: str,
-        keys: Iterable[str],
+        keys: Iterable[str | tuple[str, str]],
         *,
         batch_size: int = 1000,
         quiet: bool = False,
@@ -716,14 +725,21 @@ class Connection:
         be unbounded. Unlike delete_objects() a per-key failure carries S3's
         error code and message.
 
+        An item is a key, or a ``(key, etag)`` pair (ETag without quotes) to
+        delete that key only if its ETag still matches. A mismatch is yielded
+        as ``deleted=False`` with code "PreconditionFailed" and the object is
+        kept. Items may be mixed. An empty etag raises ValueError before
+        anything is sent.
+
         A key that did not exist is ``deleted`` like any other (S3 deletes are
-        idempotent). With ``quiet=True`` S3 omits the deleted entries and only
-        failures are yielded. A batch that fails as a whole raises ValueError
-        from the iteration; batches already yielded were deleted.
-        ``batch_size`` may not exceed 1000, the S3 limit per request.
+        idempotent, with or without an etag). With ``quiet=True`` S3 omits the
+        deleted entries and only failures are yielded. A batch that fails as a
+        whole raises ValueError from the iteration; batches already yielded
+        were deleted. ``batch_size`` may not exceed 1000, the S3 limit per
+        request.
 
         Example:
-            for o in conn.delete_objects2(bucket, keys):
+            for o in conn.delete_objects2(bucket, [("a.txt", etag_a), "b.txt"]):
                 if not o.deleted:
                     log.error("%s: %s %s", o.key, o.code, o.message)
         """
@@ -1079,8 +1095,19 @@ class Connection:
         self._outstanding_response = None  # Response consumed
         return (resp.status, resp.getheaders())
 
-    def _s3_delete_request(self, bucket: str, key: str) -> tuple[int, list[tuple[str, str]]]:
-        resp = self._s3_request("DELETE", bucket, key, {}, {}, b"")
+    def _s3_delete_request(
+        self, bucket: str, key: str, if_match: str | None = None
+    ) -> tuple[int, list[tuple[str, str]]]:
+        headers: dict[str, str] = {}
+        if if_match:
+            headers["If-Match"] = f'"{if_match}"'  # quotes required by HTTP
+        resp = self._s3_request("DELETE", bucket, key, {}, headers, b"")
+        if resp.status == 412:
+            resp.read()
+            self._outstanding_response = None
+            raise PreconditionFailed(
+                f"Precondition failed: ETag of {key!r} no longer matches {if_match!r}"
+            )
         if resp.status != NO_CONTENT:
             raise_http_resp_error(resp)
         resp.read()  # NOTE: Should be zero size response. Required to reset the connection
@@ -2272,18 +2299,21 @@ def sha256_hex_to_base64(hex_string):
 #################################
 
 
-def _render_delete_bulk_content(keys, quiet):
+def _render_delete_bulk_content(keys: Iterable[str | tuple[str, str]], quiet: bool) -> bytes:
     delete = Element("Delete")
     if quiet:
         quiet_element = SubElement(delete, "Quiet")
         quiet_element.text = "true"
-    objects = []
-    for name in keys:
-        obj = Element("Object")
-        key = SubElement(obj, "Key")
-        key.text = name
-        objects.append(obj)
-    delete.extend(objects)
+    for item in keys:
+        obj = SubElement(delete, "Object")
+        if isinstance(item, tuple):
+            name, etag = item
+            if not etag:
+                raise ValueError(f"empty etag for key {name!r}")
+            SubElement(obj, "Key").text = name
+            SubElement(obj, "ETag").text = f'"{etag}"'
+        else:
+            SubElement(obj, "Key").text = item
     return tostring(delete)
 
 

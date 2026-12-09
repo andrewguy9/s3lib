@@ -514,6 +514,13 @@ with Connection(access_id, secret) as s3:
     for o in s3.delete_objects2("mybucket", ["a.txt", "b.txt"]):
         if not o.deleted:
             print(o.key, o.code, o.message)  # e.g. a.txt AccessDenied Access Denied
+
+    # Conditional delete: only if the object is still the version you saw.
+    # A mismatch keeps the object: PreconditionFailed for one key, a
+    # deleted=False outcome with code "PreconditionFailed" in bulk.
+    s3.delete_object("mybucket", "file.txt", if_match=etag)
+    for o in s3.delete_objects2("mybucket", [("a.txt", etag_a), ("b.txt", etag_b)]):
+        print(o.key, o.deleted, o.code)
 ```
 
 ### Connection Options

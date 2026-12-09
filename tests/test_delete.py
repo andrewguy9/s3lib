@@ -67,6 +67,37 @@ def test_delete_object_raises_on_unexpected_status():
         conn.delete_object("b", "k")
 
 
+def test_delete_object_if_match_sends_quoted_etag():
+    conn = Connection("someaccess", b"somesecret")
+    captured = {}
+
+    def fake_request(method, bucket, key, args, headers, content, **kw):
+        captured["headers"] = dict(headers)
+        resp = mock.Mock()
+        resp.status = 204
+        resp.getheaders.return_value = []
+        resp.read.return_value = b""
+        return resp
+
+    conn._s3_request = fake_request
+    conn.delete_object("b", "k", if_match="abc123")
+    assert captured["headers"] == {"If-Match": '"abc123"'}
+    conn.delete_object("b", "k")
+    assert captured["headers"] == {}
+
+
+def test_delete_object_if_match_mismatch_raises_precondition_failed():
+    conn, _ = _conn_with_fake_request(status=412)
+    with pytest.raises(s3lib.PreconditionFailed, match="no longer matches 'abc'"):
+        conn.delete_object("b", "k", if_match="abc")
+
+
+def test_delete_object_if_match_missing_key_raises():
+    conn, _ = _conn_with_fake_request(status=404)
+    with pytest.raises(ValueError):
+        conn.delete_object("b", "k", if_match="abc")
+
+
 # --- delete_objects -------------------------------------------------------------
 
 
@@ -157,6 +188,30 @@ def test_delete_objects_is_built_on_delete_objects2():
     assert list(conn.delete_objects("b", ["k1", "k2"])) == [("k1", "Deleted"), ("k2", "Error")]
 
 
+def test_delete_objects2_renders_etag_per_key():
+    conn, calls = _conn_with_fake_request(status=200, body=_bulk_response())
+    list(conn.delete_objects2("b", ["plain", ("cond", "abc123")]))
+    body = calls[0]["content"]
+    assert b"<Object><Key>plain</Key></Object>" in body
+    assert b'<Object><Key>cond</Key><ETag>"abc123"</ETag></Object>' in body
+
+
+def test_delete_objects2_rejects_empty_etag_before_sending():
+    conn, calls = _conn_with_fake_request(status=200, body=_bulk_response())
+    with pytest.raises(ValueError, match="empty etag"):
+        list(conn.delete_objects2("b", [("k", "")]))
+    assert calls == []
+
+
+def test_delete_objects2_mismatch_is_an_outcome_not_an_exception():
+    body = _bulk_response(
+        _error("k", "PreconditionFailed", "At least one of the pre-conditions you specified did not hold")
+    )
+    conn, _ = _conn_with_fake_request(status=200, body=body)
+    (o,) = conn.delete_objects2("b", [("k", "stale")])
+    assert (o.key, o.deleted, o.code) == ("k", False, "PreconditionFailed")
+
+
 # --- against S3 -----------------------------------------------------------------
 
 
@@ -186,3 +241,37 @@ def test_s3_delete_is_idempotent():
             s3lib.DeleteOutcome("test_delete_c", True, None, None),
             s3lib.DeleteOutcome("test_delete_never", True, None, None),
         }
+
+
+def test_s3_conditional_delete():
+    access_id, secret_key = _creds()
+    with s3lib.Connection(access_id, secret_key) as conn:
+        try:
+            result = conn.put_object2(BUCKET, "test_cdel_a", b"hello")
+            assert result
+            etag = result["etag"]
+            # Stale etag: kept, and the caller is told.
+            with pytest.raises(s3lib.PreconditionFailed):
+                conn.delete_object(BUCKET, "test_cdel_a", if_match="0" * 32)
+            assert conn.get_object2(BUCKET, "test_cdel_a", into=bytes)[0] == b"hello"
+            # Current etag: gone.
+            assert conn.delete_object(BUCKET, "test_cdel_a", if_match=etag)[0] == 204
+            # Conditional delete of a key that is no longer there is not silent.
+            with pytest.raises(ValueError, match="NoSuchKey"):
+                conn.delete_object(BUCKET, "test_cdel_a", if_match=etag)
+
+            conn.put_object2(BUCKET, "test_cdel_b", b"hello")
+            conn.put_object2(BUCKET, "test_cdel_c", b"hello")
+            outcomes = {
+                o.key: o for o in conn.delete_objects2(
+                    BUCKET, [("test_cdel_b", "0" * 32), ("test_cdel_c", etag), "test_cdel_never"]
+                )
+            }
+            assert outcomes["test_cdel_b"].deleted is False
+            assert outcomes["test_cdel_b"].code == "PreconditionFailed"
+            assert outcomes["test_cdel_c"].deleted is True
+            assert outcomes["test_cdel_never"].deleted is True
+            assert conn.get_object2(BUCKET, "test_cdel_b", into=bytes)[0] == b"hello"
+        finally:
+            for k in ("test_cdel_a", "test_cdel_b", "test_cdel_c"):
+                conn.delete_object(BUCKET, k)
