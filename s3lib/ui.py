@@ -1,5 +1,6 @@
 import sys
 from base64 import b64encode
+from contextlib import nullcontext
 from json import dumps
 from os import PathLike, environ
 from os.path import expanduser
@@ -15,8 +16,10 @@ from . import (
     LIST_BUCKET_KEY,
     ChecksumMismatch,
     Connection,
+    PreconditionFailed,
     S3Error,
     TruncatedBody,
+    guess_content_type,
     sign,
 )
 
@@ -285,13 +288,25 @@ Usage:
     s3put [options] [--header=<header>]... <bucket> <object> [<file>]
 
 Options:
-    --host=<host>       Name of host.
-    --port=<port>       Port to connect to.
-    --creds=<creds>     Name of file to find aws access id and secret key.
-    --no-checksum       Disable checksum calculation (for stdin uploads)
-    --create-only       Only upload if object doesn't exist (returns 412 if exists)
-    --if-match=<etag>   Only upload if current ETag matches (optimistic locking)
-    --http              Use HTTP instead of HTTPS (useful in VPCs).
+    --host=<host>           Name of host.
+    --port=<port>           Port to connect to.
+    --creds=<creds>         Name of file to find aws access id and secret key.
+    --content-type=<type>   Content-Type to store with the object.
+    --guess-content-type    Infer the Content-Type from <object>'s extension.
+    --charset=<charset>     Record the text encoding of the bytes being sent,
+                            e.g. utf-8. Stored as the charset of the Content-Type.
+    --header=<header>       Extra header as key:value (repeatable).
+    --no-checksum           Accepted for compatibility; has no effect. The body
+                            is always sent with a SHA-256 checksum unless it is
+                            a regular file, which S3 checks by Content-MD5.
+    --create-only           Only upload if object doesn't exist (exit 1 if it does)
+    --if-match=<etag>       Only upload if current ETag matches (optimistic locking)
+    --http                  Use HTTP instead of HTTPS (useful in VPCs).
+
+<file> is streamed from disk. Without <file> the body is read from stdin and
+spooled to a temp file so it can be measured, hashed and retried; memory use
+stays constant either way. Nothing about the content type is guessed without
+the --guess-content-type flag.
 """
 
 
@@ -308,65 +323,61 @@ def put_main(argv=None) -> None:
     args = docopt(PUT_USAGE, argv)
     (access_id, secret_key) = load_creds(args.get("--creds"))
     use_ssl = not args.get("--http")
-    headers = {}
+    bucket: str = args["<bucket>"]
+    key: str = args["<object>"]
+    file_path = args.get("<file>")
+
+    headers: dict[str, str] = {}
     for header in args.get("--header", []):
         try:
-            (key, value) = header.split(":", 1)
-            headers[key] = value
+            (name, value) = header.split(":", 1)
+            headers[name] = value
         except ValueError:
             raise ValueError(f"Header '{header}' is not of form key:value")
 
+    # Content-Type has three sources; they must not disagree.
+    content_type = args.get("--content-type")
+    header_ct = next((v for k, v in headers.items() if k.lower() == "content-type"), None)
+    if content_type and header_ct and content_type.strip() != header_ct.strip():
+        raise ValueError(
+            f"--content-type {content_type!r} disagrees with --header Content-Type {header_ct!r}"
+        )
+    if args.get("--guess-content-type"):
+        if content_type or header_ct:
+            raise ValueError("--guess-content-type cannot be combined with an explicit Content-Type")
+        content_type = guess_content_type(key, b"")
+    if content_type and not header_ct:
+        headers["Content-Type"] = content_type
+
+    # ETags from the command line may or may not carry their quotes.
+    if_match = (args.get("--if-match") or "").strip('"') or None
+
+    # A file is streamed from disk; stdin is handed to the library, which
+    # spools it to a temp file so it can be measured, hashed and retried.
+    source = open(file_path, "rb") if file_path is not None else nullcontext(get_input_fd(None))
+
     with Connection(
         access_id, secret_key, args.get("--host"), args.get("--port"), use_ssl=use_ssl
-    ) as s3:
-        file_path = args.get("<file>")
-
-        # Determine checksum setting
-        if args.get("--no-checksum"):
-            # User explicitly disabled checksumming
-            checksum_algorithm = None
-        else:
-            # Let put_object use default behavior:
-            # - stdin/bytes will get SHA256 auto-calculated
-            # - files will remain as file objects and skip checksumming
-            checksum_algorithm = None
-
-        # Handle ETag for conditional upload
-        # User provides ETag from command line (may or may not have quotes)
-        # Strip quotes if present to ensure consistent format
-        if_match = args.get("--if-match")
-        if if_match:
-            if_match = if_match.strip('"')
-
-        # Read stdin into bytes so checksums can be calculated
-        # For regular files, pass file object to avoid memory issues
-        if file_path is None:
-            # stdin - read into bytes for checksum calculation
-            if hasattr(sys.stdin, "buffer"):
-                data = sys.stdin.buffer.read()
-            else:
-                data = sys.stdin.read().encode("utf-8")
-        else:
-            # Regular file - pass as file object
-            data = open(file_path, "rb")
-
+    ) as s3, source as data:
         try:
             (status, resp_headers) = s3.put_object(
-                args.get("<bucket>"),
-                args.get("<object>"),
+                bucket,
+                key,
                 data,
                 headers,
-                checksum_algorithm=checksum_algorithm,
-                if_none_match=args.get("--create-only"),
+                if_none_match=bool(args.get("--create-only")),
                 if_match=if_match,
+                charset=args.get("--charset"),
             )
-        finally:
-            # Close file if we opened it
-            if file_path is not None and hasattr(data, "close"):
-                data.close()
-        print("HTTP Code: ", status)
-        for header, value in resp_headers:
-            print(f"{header}: {value}")
+        except PreconditionFailed as e:
+            print(f"412 Precondition Failed - {e.what or e.message}", file=sys.stderr)
+            sys.exit(1)
+        except S3Error as e:
+            print(str(e).splitlines()[0], file=sys.stderr)
+            sys.exit(1)
+    print("HTTP Code: ", status)
+    for header, value in resp_headers:
+        print(f"{header}: {value}")
 
 
 RM_USAGE = """

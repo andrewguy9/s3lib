@@ -118,22 +118,31 @@ Options:
 
 ### s3put - Upload objects
 
-Upload a file:
+Upload a file. It is streamed from disk; memory use does not depend on its size:
 
 ```bash
 s3put mybucket remote-file.txt local-file.txt
 ```
 
-Upload from stdin:
+Upload from stdin. The stream is spooled to a temp file so it can be measured, hashed and retried:
 
 ```bash
 echo "Hello World" | s3put mybucket hello.txt
 ```
 
-Upload with custom headers:
+Say what the bytes are. Nothing is guessed unless you ask:
 
 ```bash
-s3put mybucket file.txt local.txt --header "Content-Type:text/plain" --header "Cache-Control:max-age=3600"
+s3put --content-type audio/mpeg mybucket song.mp3 song.mp3
+s3put --charset utf-8 mybucket notes.txt notes.txt        # stored as text/plain; charset=utf-8
+s3put --guess-content-type mybucket report.json report.json  # from the key's extension
+```
+
+Conditional uploads:
+
+```bash
+s3put --create-only mybucket config.json config.json       # exit 1 if it already exists
+s3put --if-match "$etag" mybucket config.json config.json  # exit 1 if it changed since you read it
 ```
 
 Options:
@@ -141,7 +150,12 @@ Options:
 - `--host HOST` - Custom S3 endpoint hostname
 - `--port PORT` - Custom port
 - `--creds FILE` - Path to credentials file
+- `--content-type TYPE` - Content-Type to store with the object
+- `--guess-content-type` - Infer the Content-Type from the key's extension
+- `--charset CHARSET` - Record the text encoding of the bytes being sent
 - `--header KEY:VALUE` - Add custom HTTP headers (repeatable)
+- `--create-only` / `--if-match ETAG` - Conditional upload; quotes on the ETag are optional
+- `--http` - Use HTTP instead of HTTPS
 
 ### s3head - Get object metadata
 
