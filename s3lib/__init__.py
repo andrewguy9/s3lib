@@ -654,15 +654,35 @@ class Connection:
     def delete_object(self, bucket: str, key: str) -> tuple[int, list[tuple[str, str]]]:
         """Delete key from bucket.
 
+        S3 deletes are idempotent: a key that does not exist is reported
+        exactly like one that did, so this cannot tell you whether anything
+        was there. The status is 204 whenever the call returns; any other
+        response raises ValueError.
+
         Returns (status, headers) where headers is a list of (name, value) pairs.
         """
         status, headers = self._s3_delete_request(bucket, key)
         return (status, headers)
 
     def delete_objects(
-        self, bucket: str, keys: Iterable[str], batch_size=1000, quiet=False
-    ):
-        """delete keys from bucket"""
+        self, bucket: str, keys: Iterable[str], batch_size: int = 1000, quiet: bool = False
+    ) -> Generator[tuple[str, str], None, None]:
+        """Delete keys from bucket in batches, yielding (key, result) per key.
+
+        This is a generator: nothing is sent until it is iterated, and keys are
+        consumed lazily, one batch at a time, so ``keys`` may be unbounded.
+
+        ``result`` is the string "Deleted" or "Error". A key that did not
+        exist is "Deleted" like any other (S3 deletes are idempotent). An
+        "Error" is a per-key failure such as AccessDenied inside an otherwise
+        successful batch; the reason is not available here, see
+        delete_objects2(). With ``quiet=True`` S3 omits the "Deleted" entries
+        and only errors are yielded.
+
+        A batch that fails as a whole raises ValueError from the iteration;
+        batches already yielded were deleted. ``batch_size`` may not exceed
+        1000, the S3 limit per request.
+        """
         for batch in batchify(batch_size, keys):
             xml = self._s3_delete_bulk_request(bucket, batch, quiet)
             results = _parse_delete_bulk_response(xml)
@@ -2285,7 +2305,7 @@ def _tag_normalize(name: str) -> str:
         return name
 
 
-def _parse_delete_bulk_response(xml: str) -> Generator[tuple[str, str], None, None]:
+def _parse_delete_bulk_response(xml: bytes) -> Generator[tuple[str, str], None, None]:
     actions = parse(xml)
     for action in actions:
         if action is None:

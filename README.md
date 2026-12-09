@@ -505,9 +505,10 @@ with Connection(access_id, secret) as s3:
     # Delete one object
     s3.delete_object("mybucket", "file.txt")
 
-    # Bulk delete
-    for key, ok in s3.delete_objects("mybucket", ["a.txt", "b.txt"]):
-        print(key, ok)
+    # Bulk delete: a lazy generator, nothing is sent until iterated.
+    # result is "Deleted" or "Error"; keys that did not exist are "Deleted" too.
+    for key, result in s3.delete_objects("mybucket", ["a.txt", "b.txt"]):
+        print(key, result)
 ```
 
 ### Connection Options
