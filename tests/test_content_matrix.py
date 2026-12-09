@@ -204,29 +204,23 @@ def _get(conn, key):
     return stream.read(), headers.get("Content-Type")
 
 
+@pytest.mark.parametrize("kind", ("bytes", "str", "r_file"))
 @pytest.mark.parametrize("enc", ENCODINGS)
-def test_s3_round_trip_matrix(enc, tmp_path):
+def test_s3_round_trip_matrix(enc, kind, tmp_path):
     access_id, secret_key = _creds()
     text = ENCODINGS[enc]
     raw = text.encode(enc)
-    want_ct = f"text/plain; charset={enc}"
-    keys = []
+    key = f"test_matrix_{enc}_{kind}"
+    handle = make_handle(kind, text, enc, tmp_path)
+    charset = None if kind == "r_file" else enc  # the text file supplies its own
     with s3lib.Connection(access_id, secret_key) as conn:
         try:
-            for kind in ("bytes", "str", "r_file"):
-                key = f"test_matrix_{enc}_{kind}"
-                keys.append(key)
-                handle = make_handle(kind, text, enc, tmp_path)
-                try:
-                    charset = None if kind == "r_file" else enc
-                    assert conn.put_object2(BUCKET, key, handle, charset=charset)
-                finally:
-                    if hasattr(handle, "close"):
-                        handle.close()
-                assert _get(conn, key) == (raw, want_ct), kind
+            assert conn.put_object2(BUCKET, key, handle, charset=charset)
+            assert _get(conn, key) == (raw, f"text/plain; charset={enc}")
         finally:
-            for key in keys:
-                conn.delete_object(BUCKET, key)
+            if hasattr(handle, "close"):
+                handle.close()
+            conn.delete_object(BUCKET, key)
 
 
 def test_s3_bytes_without_charset_get_s3_default_content_type():
