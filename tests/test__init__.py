@@ -498,7 +498,7 @@ def test_put_object2_returns_put_result():
     conn = Connection("someaccess", b"somesecret")
 
     resp_headers = [
-        ("etag", '"abc123"'),
+        ("ETag", '"abc123"'),  # as S3 spells it
         ("x-amz-version-id", "v1"),
         ("x-amz-checksum-sha256", "base64checksum=="),
     ]

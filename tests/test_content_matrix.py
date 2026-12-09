@@ -285,6 +285,9 @@ def test_s3_get_verifies_against_the_stored_sha256():
             assert result and result["checksum"]
             _, headers = conn.get_object2(BUCKET, key, into=bytes)
             assert headers["x-amz-checksum-sha256"] == result["checksum"]
+            # S3 spells the header "ETag"; the result must still carry it, unquoted.
+            assert result["etag"] and '"' not in result["etag"]
+            assert headers["ETag"] == f'"{result["etag"]}"'
             # The verifier ran: a stream whose bytes we tamper with is rejected.
             stream, headers = conn.get_object2(BUCKET, key)
             with stream:

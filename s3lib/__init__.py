@@ -414,7 +414,7 @@ class Connection:
 
             # Only download if changed (caching)
             headers = conn.head_object(bucket, key)
-            cached_etag = dict(headers)['etag'].strip('"')  # Remove quotes
+            cached_etag = dict(headers)['ETag'].strip('"')  # Remove quotes
             response = conn.get_object(bucket, key, if_none_match=cached_etag)
             if response.status == 304:
                 # Use cached version
@@ -824,7 +824,7 @@ class Connection:
 
             # Safe overwrite with optimistic locking
             headers_resp = conn.head_object(bucket, key)
-            etag = dict(headers_resp)['etag'].strip('"')  # Remove quotes
+            etag = dict(headers_resp)['ETag'].strip('"')  # Remove quotes
             conn.put_object(bucket, key, new_data, if_match=etag)
         """
         return self._s3_put_request(
@@ -937,21 +937,22 @@ class Connection:
             )
         except PreconditionFailed:
             return None
+        # Header names are matched case-insensitively: S3 sends "ETag".
         h = dict(resp_headers)
 
         # Strip surrounding quotes S3 wraps ETags in
-        etag = h.get("etag", "").strip('"')
+        etag = (_header(h, "etag") or "").strip('"')
 
         # checksum confirmation — S3 echoes back whichever algorithm was used
         checksum = (
-            h.get("x-amz-checksum-sha256")
-            or h.get("x-amz-checksum-sha1")
-            or h.get("x-amz-checksum-md5")
+            _header(h, "x-amz-checksum-sha256")
+            or _header(h, "x-amz-checksum-sha1")
+            or _header(h, "x-amz-checksum-md5")
         )
 
         return PutResult(
             etag=etag,
-            version_id=h.get("x-amz-version-id"),
+            version_id=_header(h, "x-amz-version-id"),
             checksum=checksum,
         )
 
