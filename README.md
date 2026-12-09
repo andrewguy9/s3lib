@@ -276,6 +276,21 @@ with Connection(access_id, secret) as s3:
             data = stream.read()
 ```
 
+**Asking for the body in another form.** The default returns a stream and never holds the object in memory. For small objects, `into=` reads the body for you and the first element becomes that type. Conditional responses still return `None` in the first position whatever `into` is.
+
+```python
+with Connection(access_id, secret) as s3:
+    data, headers = s3.get_object2("mybucket", "file.bin", into=bytes)
+
+    # Text: the charset comes from the stored Content-Type (see put_object2's charset=)
+    text, headers = s3.get_object2("mybucket", "notes.txt", into=str)
+
+    # Text stored without a charset: say what it is. Never guessed.
+    text, headers = s3.get_object2("mybucket", "legacy.txt", into=str, charset="cp1252")
+```
+
+With `into=str`, a `charset=` that disagrees with the stored Content-Type raises `ValueError`, and so does an object whose Content-Type carries no charset when none is given. Bytes are decoded exactly as stored: no newline translation.
+
 #### get_object (low-level)
 
 `get_object` returns the raw `HTTPResponse`. Conditional responses (304, 412) are returned as status codes — no exception is raised.

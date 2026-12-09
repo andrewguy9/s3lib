@@ -22,7 +22,7 @@ from tempfile import TemporaryFile
 from stat import S_ISREG, ST_SIZE
 from sys import stderr
 from time import time
-from typing import IO, TypedDict
+from typing import IO, TypedDict, overload
 from urllib.parse import quote
 from xml.etree.ElementTree import Element, SubElement, tostring
 from xml.etree.ElementTree import fromstring as parse
@@ -382,6 +382,7 @@ class Connection:
         )
         return response
 
+    @overload
     def get_object2(
         self,
         bucket: str,
@@ -389,13 +390,54 @@ class Connection:
         if_match: str | None = None,
         if_none_match: str | None = None,
         byte_range: tuple[int | None, int | None] | None = None,
-    ) -> tuple["S3ByteStream", dict[str, str]] | tuple[None, dict[str, str]]:
+        *,
+        into: None = None,
+        charset: str | None = None,
+    ) -> tuple["S3ByteStream", dict[str, str]] | tuple[None, dict[str, str]]: ...
+
+    @overload
+    def get_object2(
+        self,
+        bucket: str,
+        key: str,
+        if_match: str | None = None,
+        if_none_match: str | None = None,
+        byte_range: tuple[int | None, int | None] | None = None,
+        *,
+        into: type[bytes],
+        charset: str | None = None,
+    ) -> tuple[bytes | None, dict[str, str]]: ...
+
+    @overload
+    def get_object2(
+        self,
+        bucket: str,
+        key: str,
+        if_match: str | None = None,
+        if_none_match: str | None = None,
+        byte_range: tuple[int | None, int | None] | None = None,
+        *,
+        into: type[str],
+        charset: str | None = None,
+    ) -> tuple[str | None, dict[str, str]]: ...
+
+    def get_object2(
+        self,
+        bucket: str,
+        key: str,
+        if_match: str | None = None,
+        if_none_match: str | None = None,
+        byte_range: tuple[int | None, int | None] | None = None,
+        *,
+        into: type[bytes] | type[str] | None = None,
+        charset: str | None = None,
+    ) -> tuple["S3ByteStream | bytes | str | None", dict[str, str]]:
         """
-        Fetch an S3 object, returning a stream and headers.
+        Fetch an S3 object, returning its body and headers.
 
         Unlike get_object(), this method hides all HTTP complexity. The caller
-        receives either a stream to read from, or None if the server returned
-        no body.
+        receives either the body in the form they asked for, or None if the
+        server returned no body.
 
         Args:
             bucket: S3 bucket name
@@ -406,18 +448,29 @@ class Connection:
                            returns (None, headers) with the server's 304 response
             byte_range: (start, end) byte positions, inclusive, 0-based. Either
                         can be None for "from start" or "to end".
+            into: What to turn the body into. The default, None, returns an
+                  S3ByteStream and never holds the object in memory. ``bytes``
+                  reads the whole body and returns it. ``str`` reads the whole
+                  body and decodes it; the charset comes from the object's
+                  stored Content-Type or from ``charset``. Never guessed.
+            charset: The encoding to decode with when ``into=str``. Required if
+                     the stored Content-Type carries no charset; if both are
+                     present they must agree. Only allowed with ``into=str``.
 
         Returns:
-            (S3ByteStream, headers) — data is available. Caller MUST always use
+            (S3ByteStream, headers) — into=None. Caller MUST always use
                 the stream as a context manager. If the stream is fully consumed,
                 the underlying connection may be reused. If the stream is not fully
                 consumed, the connection will be force-closed on exit, preventing reuse.
-            (None, headers) — no body. Either:
+            (bytes, headers) — into=bytes. The body has been read in full.
+            (str, headers) — into=str. The body has been read and decoded.
+            (None, headers) — no body, whatever ``into`` was. Either:
                 - 304: if_none_match matched, object unchanged
                 - 412: if_match failed, object has changed
 
         Raises:
-            ValueError: On any unexpected HTTP response status
+            ValueError: On any unexpected HTTP response status; with into=str,
+                        when no charset is known or two sources disagree.
 
         Examples:
             # Basic streaming download — always use as context manager
@@ -425,6 +478,11 @@ class Connection:
             with stream:
                 while chunk := stream.read(65536):
                     process(chunk)
+
+            # Small objects: ask for the body as bytes or text
+            data, headers = conn.get_object2(bucket, key, into=bytes)
+            text, headers = conn.get_object2(bucket, key, into=str)  # charset from Content-Type
+            text, headers = conn.get_object2(bucket, key, into=str, charset="utf-8")
 
             # Caching — skip download if unchanged
             stream, headers = conn.get_object2(bucket, key, if_none_match=cached_etag)
@@ -447,6 +505,11 @@ class Connection:
             with stream:
                 header_bytes = stream.read()
         """
+        if into not in (None, bytes, str):
+            raise TypeError(f"into must be None, bytes or str, not {into!r}")
+        if charset is not None and into is not str:
+            raise ValueError("charset= is only meaningful with into=str")
+
         response, resp_headers = self._s3_get_request(
             bucket,
             key,
@@ -466,7 +529,17 @@ class Connection:
                 self._disconnect()
 
         stream = S3ByteStream(response, on_close=_on_close)
-        return (stream, resp_headers)
+        if into is None:
+            return (stream, resp_headers)
+
+        if into is bytes:
+            with stream:
+                return (_read_all(stream), resp_headers)
+        with stream:
+            # Resolve the charset before reading: a bad request then raises out
+            # of the context, which closes the response without draining it.
+            decode_with = _resolve_get_charset(resp_headers, charset)
+            return (_read_all(stream).decode(decode_with), resp_headers)
 
     def get_object_url(self, bucket: str, key: str, proto="https") -> str:
         """get a public url for the object in the bucket."""
@@ -1720,6 +1793,35 @@ def _same_charset(a: str, b: str) -> bool:
 def _header(headers: dict[str, str], name: str) -> str | None:
     """Case-insensitive header lookup."""
     return next((v for k, v in headers.items() if k.lower() == name.lower()), None)
+
+
+def _read_all(stream: "S3ByteStream") -> bytes:
+    """Read a stream to the end in chunks, so it registers as exhausted."""
+    buf = bytearray()
+    while chunk := stream.read(SPOOL_CHUNK):
+        buf += chunk
+    return bytes(buf)
+
+
+def _resolve_get_charset(headers: dict[str, str], charset: str | None) -> str:
+    """Decide how to decode a fetched body. Never guess.
+
+    Sources are the stored Content-Type's charset parameter and the caller's
+    ``charset``. One source is used; two must agree; none is an error.
+    """
+    content_type = _header(headers, "Content-Type")
+    stored = _content_type_charset(content_type) if content_type else None
+    if stored is not None and charset is not None and not _same_charset(stored, charset):
+        raise ValueError(
+            f"charset {charset!r} disagrees with the stored Content-Type {content_type!r}"
+        )
+    resolved = charset or stored
+    if resolved is None:
+        raise ValueError(
+            "into=str needs a charset: the stored Content-Type "
+            f"{content_type!r} has none, so pass charset="
+        )
+    return resolved
 
 
 def _prepare_content(

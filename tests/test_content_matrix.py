@@ -258,6 +258,9 @@ def test_s3_round_trip_matrix(enc, kind, tmp_path):
         try:
             assert conn.put_object2(BUCKET, key, handle, charset=charset)
             assert _get(conn, key) == (raw, f"text/plain; charset={enc}")
+            # The stored charset is enough to get the text back untouched.
+            assert conn.get_object2(BUCKET, key, into=str)[0] == text
+            assert conn.get_object2(BUCKET, key, into=bytes)[0] == raw
         finally:
             if hasattr(handle, "close"):
                 handle.close()
@@ -272,6 +275,9 @@ def test_s3_bytes_without_charset_get_s3_default_content_type():
         try:
             assert conn.put_object2(BUCKET, key, raw)
             assert _get(conn, key) == (raw, "binary/octet-stream")
+            with pytest.raises(ValueError, match="pass charset="):
+                conn.get_object2(BUCKET, key, into=str)
+            assert conn.get_object2(BUCKET, key, into=str, charset="latin-1")[0] == raw.decode("latin-1")
         finally:
             conn.delete_object(BUCKET, key)
 
