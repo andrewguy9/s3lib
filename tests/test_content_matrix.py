@@ -66,17 +66,27 @@ def _parse_request(raw: bytes):
     return lines[0], headers, body
 
 
-def wire_put(data, charset=None, headers=None):
-    """Run put_object against a fake socket; return (request headers, body)."""
+def _capture(call):
+    """Run call(conn) against a fake socket; return (request headers, body)."""
     sock = FakeSock()
     with s3lib.Connection("someaccess", b"somesecret", region="us-east-1") as conn:
         http = HTTPConnection("s3.amazonaws.com", 443)
         http.sock = sock  # type: ignore[assignment]
         conn.conn = http
         conn._current_endpoint = conn.host
-        conn.put_object("bucket", "key", data, headers=headers, charset=charset)
+        call(conn)
     _, req_headers, body = _parse_request(bytes(sock.sent))
     return req_headers, body
+
+
+def wire_put(data, charset=None, headers=None):
+    return _capture(
+        lambda c: c.put_object("bucket", "key", data, headers=headers, charset=charset)
+    )
+
+
+def wire_put2(data, **kwargs):
+    return _capture(lambda c: c.put_object2("bucket", "key", data, **kwargs))
 
 
 def make_handle(kind, text, enc, tmp_path):
@@ -324,3 +334,48 @@ def test_wire_retry_resends_the_same_bytes_from_the_offset():
     for _, req, body in requests:
         assert body == raw[4:]
         assert req["content-length"] == "6"
+
+
+# --- Direct streaming with size= and retries=0 -------------------------------------
+
+
+def test_wire_pipe_with_size_streams_directly_once():
+    raw = ENCODINGS["utf-8"].encode("utf-8")
+    with _pipe_of(raw) as pipe:
+        req, body = wire_put2(pipe, size=len(raw), retries=0)
+    assert body == raw
+    assert req["content-length"] == str(len(raw))
+    # Not spooled: nothing could hash it, so the payload goes unsigned.
+    assert req["x-amz-content-sha256"] == "UNSIGNED-PAYLOAD"
+    assert "x-amz-checksum-sha256" not in req
+
+
+def test_wire_size_requires_retries_off():
+    with _pipe_of(b"x") as pipe:
+        with pytest.raises(ValueError, match="retries=0"):
+            wire_put2(pipe, size=1)
+
+
+def test_wire_size_must_match_measurable_content():
+    with pytest.raises(ValueError, match="measures 3 bytes"):
+        wire_put2(b"abc", size=2, retries=0)
+
+
+def test_wire_retries_zero_makes_exactly_one_attempt():
+    socks = [FailOnceSock(), FakeSock()]
+    with pytest.raises(ConnectionResetError):
+        wire_put_retrying(socks, b"abc", retries=0)
+    assert socks[1].sent == b""
+
+
+def test_s3_pipe_with_size_round_trips():
+    access_id, secret_key = _creds()
+    raw = ENCODINGS["utf-8"].encode("utf-8")
+    key = "test_matrix_pipe_size"
+    with s3lib.Connection(access_id, secret_key) as conn:
+        try:
+            with _pipe_of(raw) as pipe:
+                assert conn.put_object2(BUCKET, key, pipe, size=len(raw), retries=0)
+            assert _get(conn, key) == (raw, "binary/octet-stream")
+        finally:
+            conn.delete_object(BUCKET, key)

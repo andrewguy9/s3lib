@@ -34,6 +34,9 @@ from .types import CONTENT, WIRE_CONTENT, Readable, SeekTell, HasFileno
 # Configure module-level logger
 logger = getLogger(__name__)
 
+# Attempts after the first on connection errors, unless a call says otherwise.
+DEFAULT_RETRIES = 2
+
 # Enable debug logging via S3LIB_DEBUG environment variable
 if environ.get("S3LIB_DEBUG"):
     logging_basicConfig(
@@ -585,6 +588,9 @@ class Connection:
         if_none_match: bool = False,
         if_match: str | None = None,
         charset: str | None = None,
+        *,
+        size: int | None = None,
+        retries: int | None = None,
     ) -> "PutResult | None":
         """
         Upload an object, returning a PutResult with fields useful for consistency checks.
@@ -605,6 +611,12 @@ class Connection:
             charset: Encoding of the payload. Required for str data, which is
                 encoded with it before sending. Recorded as the Content-Type
                 charset when no Content-Type header is supplied.
+            size: Byte length of a stream that cannot be measured (pipe, socket).
+                Without it such a stream is spooled to a temp file, hashed and
+                sent with retries. With it the stream is sent directly, once,
+                with no checksum unless sha256_hint is given; requires retries=0.
+            retries: Attempts after the first on connection errors. Default 2.
+                0 sends the body exactly once and does not follow redirects.
 
         Returns:
             PutResult with:
@@ -649,6 +661,8 @@ class Connection:
                 if_none_match=if_none_match,
                 if_match=if_match,
                 charset=charset,
+                size=size,
+                retries=retries,
             )
         except PreconditionFailed:
             return None
@@ -831,6 +845,8 @@ class Connection:
         extra_headers: dict[str, str] | None = None,
         md5_hint=None,
         charset: str | None = None,
+        size: int | None = None,
+        retries: int | None = None,
     ) -> tuple[int, list]:
         """
         Execute a PUT request against S3, handling all header construction and
@@ -851,14 +867,27 @@ class Connection:
         # both, at O(1) memory.
         spool: IO[bytes] | None = None
         content_length = _content_length(content)
+        if size is not None and content_length is not None and size != content_length:
+            raise ValueError(f"size={size} but the content measures {content_length} bytes")
         if content_length is None:
             assert isinstance(content, Readable)
-            spool, content_length, digest = _spool(content)
-            content = spool
-            if sha256_hint is None:
-                sha256_hint = digest
-                if checksum_algorithm is None:
-                    checksum_algorithm = "SHA256"
+            if size is not None:
+                # Direct streaming: the body is read once as it is sent and can
+                # never be re-sent, so the caller must have turned retries off.
+                if retries != 0:
+                    raise ValueError(
+                        "size= streams the body directly and it cannot be re-sent: "
+                        "pass retries=0 to accept a single attempt, or omit size "
+                        "to spool the stream to a temp file"
+                    )
+                content_length = size
+            else:
+                spool, content_length, digest = _spool(content)
+                content = spool
+                if sha256_hint is None:
+                    sha256_hint = digest
+                    if checksum_algorithm is None:
+                        checksum_algorithm = "SHA256"
         try:
             return self._s3_put_prepared(
                 bucket,
@@ -871,6 +900,7 @@ class Connection:
                 if_none_match,
                 if_match,
                 md5_hint,
+                retries,
             )
         finally:
             if spool is not None:
@@ -888,6 +918,7 @@ class Connection:
         if_none_match: bool,
         if_match: str | None,
         md5_hint: bytes | None,
+        retries: int | None,
     ) -> tuple[int, list]:
         """Second half of _s3_put_request: content is measured and in wire form."""
         # Determine which checksum algorithm to use.
@@ -943,6 +974,7 @@ class Connection:
             content,
             sha256_hint=sha256_hint,
             md5_hint=md5_hint,
+            retries=retries,
         )
         if resp.status == 412:
             resp.read()  # consume response body before raising
@@ -966,6 +998,7 @@ class Connection:
         content: WIRE_CONTENT,
         sha256_hint: bytes | None = None,
         md5_hint: bytes | None = None,
+        retries: int | None = None,
     ) -> HTTPResponse:
         """
         Make an S3 request using AWS Signature Version 4.
@@ -981,6 +1014,9 @@ class Connection:
             content: Request body (str, bytes, or file-like object)
             sha256_hint: Pre-calculated SHA256 digest (bytes) to skip recalculation
             md5_hint: Pre-calculated MD5 digest (bytes) to skip recalculation
+            retries: Attempts after the first on connection errors; None means
+                     DEFAULT_RETRIES. 0 sends the body exactly once: no retry
+                     and no redirect re-send, for a body that cannot be re-read.
         """
 
         # Validate that previous response was consumed before making a new request
@@ -991,8 +1027,9 @@ class Connection:
             self.region = self._bucket_regions[bucket]
 
         # Try the request, handling redirects for region discovery and connection errors
-        max_redirects = 2
-        max_retries = 3  # Retry on connection errors
+        attempts = 1 + (DEFAULT_RETRIES if retries is None else retries)
+        max_redirects = 2 if attempts > 1 else 1
+        max_retries = attempts  # Attempts on connection errors
         last_error = None
 
         # A seekable body uploads from its current position. Remember where that
