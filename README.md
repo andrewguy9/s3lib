@@ -83,10 +83,10 @@ Options:
 
 ### s3get - Download objects
 
-Download an object:
+Download an object to a file:
 
 ```bash
-s3get mybucket myfile.txt --output local-file.txt
+s3get mybucket myfile.txt local-file.txt
 ```
 
 Download to stdout:
@@ -95,19 +95,26 @@ Download to stdout:
 s3get mybucket logs/app.log | grep ERROR
 ```
 
-Download multiple objects:
+Download only if it changed since you last saw it, or only if it has not:
 
 ```bash
-s3get mybucket file1.txt file2.txt --output combined.txt
+s3get --if-none-match "$etag" mybucket myfile.txt local-file.txt   # 304: exit 0, nothing written
+s3get --if-match "$etag" mybucket myfile.txt local-file.txt        # 412: exit 1
 ```
+
+The body is checked against the checksum S3 holds as it is written. On a
+mismatch or a truncated download the file is removed and the exit status is 1.
+Byte ranges carry no checksum and are not checked.
 
 Options:
 
 - `--host HOST` - Custom S3 endpoint hostname
 - `--port PORT` - Custom port
-- `--output FILE` - Write output to file (default: stdout)
 - `--creds FILE` - Path to credentials file
+- `--no-verify-checksum` - Skip the checksum check
+- `--if-match ETAG` / `--if-none-match ETAG` - Conditional download; quotes on the ETag are optional
 - `--range START-END` - Fetch only a byte range (e.g. `0-499`, `500-`, `-999`)
+- `--http` - Use HTTP instead of HTTPS
 
 ### s3put - Upload objects
 

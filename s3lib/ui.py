@@ -1,7 +1,5 @@
 import sys
 from base64 import b64encode
-from binascii import b2a_base64
-from http.client import HTTPResponse
 from json import dumps
 from os import PathLike, environ
 from os.path import expanduser
@@ -15,7 +13,10 @@ from . import (
     LIST_BUCKET_ATTRIBUTES,
     LIST_BUCKET_CHECKSUM_ATTRIBUTES,
     LIST_BUCKET_KEY,
+    ChecksumMismatch,
     Connection,
+    S3Error,
+    TruncatedBody,
     sign,
 )
 
@@ -50,16 +51,6 @@ def load_creds(path: PathLike | None) -> tuple[str, bytes]:
     # Use home dir if provided
     home_cred_path = Path(expanduser("~/.s3"))
     return load_creds_from_file(home_cred_path)
-
-
-_BUFFSIZE = 65536
-
-
-def copy(src: BinaryIO, dst: BinaryIO):
-    buf = src.read(_BUFFSIZE)
-    while len(buf) > 0:
-        dst.write(buf)
-        buf = src.read(_BUFFSIZE)
 
 
 LIST_BUCKET_ATTRIBUTES_STR = ",".join(LIST_BUCKET_ATTRIBUTES)
@@ -134,75 +125,16 @@ Options:
     --port=<port>           Port to connect to.
     --creds=<creds>         Name of file to find aws access id and secret key.
     --no-verify-checksum    Disable checksum verification
-    --if-match=<etag>       Only download if ETag matches (error if changed)
+    --if-match=<etag>       Only download if ETag matches (exit 1 if changed)
     --if-none-match=<etag>  Skip download if ETag matches (for caching)
     --range=<range>         Byte range to fetch, e.g. 0-499, 500-, -999
     --http                  Use HTTP instead of HTTPS (useful in VPCs).
+
+The body is checked against the checksum S3 holds for the object as it is
+written. On a mismatch or a truncated download <file> is removed and the exit
+status is 1; when writing to stdout, whatever was already written stays.
+Byte ranges carry no checksum and are not checked.
 """
-
-
-def verified_copy(src: HTTPResponse, dst: BinaryIO, verify: bool = True) -> None:
-    """
-    Copy from HTTP response to destination, optionally verifying checksum.
-
-    Args:
-        src: HTTPResponse object (has .getheaders() and .read())
-        dst: File-like object to write to
-        verify: If True, verify x-amz-checksum-sha256/sha1/md5 if present
-
-    Raises:
-        ValueError: If checksum verification fails
-    """
-    # Check for available checksums (prefer SHA256 > SHA1 > MD5)
-    headers = dict(src.getheaders())
-    expected_checksum = None
-    algorithm = None
-
-    if headers.get("x-amz-checksum-sha256"):
-        expected_checksum = headers.get("x-amz-checksum-sha256")
-        algorithm = "SHA256"
-    elif headers.get("x-amz-checksum-sha1"):
-        expected_checksum = headers.get("x-amz-checksum-sha1")
-        algorithm = "SHA1"
-    elif headers.get("x-amz-checksum-md5"):
-        expected_checksum = headers.get("x-amz-checksum-md5")
-        algorithm = "MD5"
-
-    if verify and expected_checksum and algorithm:
-        # Copy while hashing
-        if algorithm == "SHA256":
-            from hashlib import sha256
-
-            hasher = sha256()
-        elif algorithm == "SHA1":
-            from hashlib import sha1
-
-            hasher = sha1()
-        elif algorithm == "MD5":
-            from hashlib import md5
-
-            hasher = md5()
-        else:
-            raise NotImplementedError(f"Unrecognized hasher: {algorithm}")
-
-        buf = src.read(_BUFFSIZE)
-        while len(buf) > 0:
-            hasher.update(buf)
-            dst.write(buf)
-            buf = src.read(_BUFFSIZE)
-
-        # Verify
-        actual_checksum = b2a_base64(hasher.digest()).strip().decode("ascii")
-        if actual_checksum != expected_checksum:
-            raise ValueError(
-                f"Checksum verification failed!\n"
-                f"Algorithm: {algorithm}\n"
-                f"Expected:  {expected_checksum}\n"
-                f"Actual:    {actual_checksum}"
-            )
-    else:
-        # No checksum or verification disabled - just copy
-        copy(src, dst)
 
 
 def _parse_range(range_str: str) -> tuple[int | None, int | None]:
@@ -230,54 +162,42 @@ def get_main(argv=None) -> None:
     if args.get("--range"):
         byte_range = _parse_range(args["--range"])
 
+    # ETags from the command line may or may not carry their quotes.
+    if_match = (args.get("--if-match") or "").strip('"') or None
+    if_none_match = (args.get("--if-none-match") or "").strip('"') or None
+
+    # Where the body goes. A Path is written by the library, which removes
+    # it again if the download fails verification; stdout is written as is.
+    into: Path | BinaryIO = Path(file_path) if file_path is not None else sys.stdout.buffer
+
     with Connection(
         access_id, secret_key, args.get("--host"), args.get("--port"), use_ssl=use_ssl
     ) as s3:
-        # Use structured API for conditional requests
-        # User provides ETags from command line (may or may not have quotes)
-        # Strip quotes if present to ensure consistent format
-        if_match = args.get("--if-match")
-        if if_match:
-            if_match = if_match.strip('"')
+        try:
+            body, headers = s3.get_object2(
+                bucket,
+                key,
+                into=into,
+                if_match=if_match,
+                if_none_match=if_none_match,
+                byte_range=byte_range,
+                verify=verify,
+            )
+        except (ChecksumMismatch, TruncatedBody) as e:
+            print(f"Download failed: {e}", file=sys.stderr)
+            sys.exit(1)
+        except S3Error as e:
+            print(str(e).splitlines()[0], file=sys.stderr)
+            sys.exit(1)
 
-        if_none_match = args.get("--if-none-match")
-        if if_none_match:
-            if_none_match = if_none_match.strip('"')
-
-        response = s3.get_object(
-            bucket,
-            key,
-            if_match=if_match,
-            if_none_match=if_none_match,
-            byte_range=byte_range,
-        )
-
-        # Handle conditional response codes
-        if response.status == 304:
-            # Not Modified - object hasn't changed, nothing to download
+    if body is None:
+        # The library reports both conditional outcomes as None. A 304 carries
+        # the object's ETag; a 412 is an error response and does not.
+        if "ETag" in headers:
             print("304 Not Modified - object unchanged", file=sys.stderr)
             return
-        elif response.status == 412:
-            # Precondition Failed - ETag didn't match
-            print("412 Precondition Failed - ETag mismatch", file=sys.stderr)
-            sys.exit(1)
-        elif response.status not in (200, 206):
-            # Other error
-            print(f"HTTP {response.status}", file=sys.stderr)
-            sys.exit(1)
-
-        # Download and verify
-        if file_path is None:
-            # Write to stdout - don't close it
-            outfile = cast(
-                BinaryIO,
-                sys.stdout.buffer if hasattr(sys.stdout, "buffer") else sys.stdout,
-            )
-            verified_copy(response, outfile, verify=verify)
-        else:
-            # Write to file
-            with open(file_path, "wb") as outfile:
-                verified_copy(response, outfile, verify=verify)
+        print("412 Precondition Failed - ETag mismatch", file=sys.stderr)
+        sys.exit(1)
 
 
 CP_USAGE = """
