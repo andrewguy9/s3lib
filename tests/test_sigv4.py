@@ -13,13 +13,12 @@ All test examples use the following credentials:
 """
 
 from s3lib.sigv4 import (
+    calculate_signature,
     create_canonical_request,
     create_string_to_sign,
-    calculate_signature,
     derive_signing_key,
     sign_request_v4,
 )
-
 
 # Test credentials from AWS documentation
 TEST_ACCESS_KEY_ID = "AKIAIOSFODNN7EXAMPLE"
@@ -47,7 +46,9 @@ class TestCanonicalRequest:
             "x-amz-content-sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "x-amz-date": "20130524T000000Z",
         }
-        payload_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        payload_hash = (
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        )
 
         expected_canonical_request = (
             "GET\n"
@@ -84,7 +85,9 @@ class TestCanonicalRequest:
             "x-amz-date": "20130524T000000Z",
             "x-amz-storage-class": "REDUCED_REDUNDANCY",
         }
-        payload_hash = "44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072"
+        payload_hash = (
+            "44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072"
+        )
 
         expected_canonical_request = (
             "PUT\n"
@@ -105,7 +108,10 @@ class TestCanonicalRequest:
         )
 
         assert canonical_request == expected_canonical_request
-        assert signed_headers == "date;host;x-amz-content-sha256;x-amz-date;x-amz-storage-class"
+        assert (
+            signed_headers
+            == "date;host;x-amz-content-sha256;x-amz-date;x-amz-storage-class"
+        )
 
     def test_get_bucket_lifecycle_canonical_request(self):
         """
@@ -120,7 +126,9 @@ class TestCanonicalRequest:
             "x-amz-content-sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "x-amz-date": "20130524T000000Z",
         }
-        payload_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        payload_hash = (
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        )
 
         expected_canonical_request = (
             "GET\n"
@@ -154,7 +162,9 @@ class TestCanonicalRequest:
             "x-amz-content-sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "x-amz-date": "20130524T000000Z",
         }
-        payload_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        payload_hash = (
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        )
 
         expected_canonical_request = (
             "GET\n"
@@ -199,7 +209,9 @@ class TestStringToSign:
 
         # The SHA256 hash of the canonical request
         # This is what we expect to see in the string to sign
-        expected_canonical_hash = "7344ae5b7ee6c3e7e6b0fe0640412a37625d1fbfff95c48bbb2dc43964946972"
+        expected_canonical_hash = (
+            "7344ae5b7ee6c3e7e6b0fe0640412a37625d1fbfff95c48bbb2dc43964946972"
+        )
 
         expected_string_to_sign = (
             "AWS4-HMAC-SHA256\n"
@@ -277,7 +289,9 @@ class TestSignatureCalculation:
 
         signature = calculate_signature(signing_key, string_to_sign)
 
-        expected_signature = "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+        expected_signature = (
+            "f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+        )
         assert signature == expected_signature
 
     def test_put_object_signature(self):
@@ -316,7 +330,9 @@ class TestSignatureCalculation:
 
         signature = calculate_signature(signing_key, string_to_sign)
 
-        expected_signature = "98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"
+        expected_signature = (
+            "98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"
+        )
         assert signature == expected_signature
 
     def test_get_bucket_lifecycle_signature(self):
@@ -353,7 +369,9 @@ class TestSignatureCalculation:
 
         signature = calculate_signature(signing_key, string_to_sign)
 
-        expected_signature = "fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543"
+        expected_signature = (
+            "fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543"
+        )
         assert signature == expected_signature
 
     def test_get_bucket_list_objects_signature(self):
@@ -390,7 +408,9 @@ class TestSignatureCalculation:
 
         signature = calculate_signature(signing_key, string_to_sign)
 
-        expected_signature = "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"
+        expected_signature = (
+            "34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7"
+        )
         assert signature == expected_signature
 
 
@@ -411,7 +431,9 @@ class TestCompleteSigningProcess:
             "x-amz-content-sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "x-amz-date": "20130524T000000Z",
         }
-        payload_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        payload_hash = (
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        )
 
         authorization_header = sign_request_v4(
             method,
@@ -449,7 +471,9 @@ class TestCompleteSigningProcess:
             "x-amz-date": "20130524T000000Z",
             "x-amz-storage-class": "REDUCED_REDUNDANCY",
         }
-        payload_hash = "44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072"
+        payload_hash = (
+            "44ce7dd67c959e0d3524ffac1771dfbba87d2b6b4b4e99e42034a8b803f8b072"
+        )
 
         authorization_header = sign_request_v4(
             method,

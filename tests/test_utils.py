@@ -21,4 +21,4 @@ def test_batchify():
 
 def test_split_args():
     assert split_args({"delete": None}) == {"delete": None}
-    assert split_args({"delete": None, 'a': 'b'}) == {"delete": None}
+    assert split_args({"delete": None, "a": "b"}) == {"delete": None}

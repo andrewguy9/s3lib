@@ -8,7 +8,6 @@ for efficient S3 operations.
 import threading
 import time
 from collections import deque
-from typing import Deque
 
 
 class ConnectionLease:
@@ -97,8 +96,17 @@ class ConnectionPool:
                     data = stream.read()
     """
 
-    def __init__(self, access_id, secret, host=None, port=None,
-                 max_connections=10, conn_timeout=60, wait_timeout=30, use_ssl=True):
+    def __init__(
+        self,
+        access_id,
+        secret,
+        host=None,
+        port=None,
+        max_connections=10,
+        conn_timeout=60,
+        wait_timeout=30,
+        use_ssl=True,
+    ):
         """
         Initialize thread-safe connection pool.
 
@@ -137,8 +145,8 @@ class ConnectionPool:
 
         # Thread-safe data structures
         # Use deque for O(1) append/pop (LIFO = MRU strategy)
-        self._available: Deque = deque()  # Available connections (MRU stack)
-        self._in_use = set()       # Connections currently leased
+        self._available: deque = deque()  # Available connections (MRU stack)
+        self._in_use = set()  # Connections currently leased
         self._all_connections = set()  # All connections ever created
 
         # Thread synchronization primitives
@@ -262,7 +270,7 @@ class ConnectionPool:
             self.host,
             self.port,
             self.conn_timeout,
-            use_ssl=self.use_ssl
+            use_ssl=self.use_ssl,
         )
 
         self._all_connections.add(conn)
@@ -398,11 +406,11 @@ class ConnectionPool:
         """
         with self._lock:
             return {
-                'total_connections': len(self._all_connections),
-                'available': len(self._available),
-                'in_use': len(self._in_use),
-                'max_connections': self.max_connections,
-                'closed': self._closed
+                "total_connections": len(self._all_connections),
+                "available": len(self._available),
+                "in_use": len(self._in_use),
+                "max_connections": self.max_connections,
+                "closed": self._closed,
             }
 
     def __enter__(self):
@@ -435,9 +443,11 @@ class ConnectionPool:
     def __repr__(self):
         """String representation for debugging."""
         with self._lock:
-            return (f"ConnectionPool(host={self.host}, "
-                    f"max_connections={self.max_connections}, "
-                    f"total={len(self._all_connections)}, "
-                    f"available={len(self._available)}, "
-                    f"in_use={len(self._in_use)}, "
-                    f"closed={self._closed})")
+            return (
+                f"ConnectionPool(host={self.host}, "
+                f"max_connections={self.max_connections}, "
+                f"total={len(self._all_connections)}, "
+                f"available={len(self._available)}, "
+                f"in_use={len(self._in_use)}, "
+                f"closed={self._closed})"
+            )
