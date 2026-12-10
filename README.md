@@ -586,6 +586,15 @@ with Connection(access_id, secret) as s3:
         pass  # ETag changed, retry with a fresh read
 ```
 
+User metadata travels as a plain dict; names come back lowercase because S3 treats them case-insensitively:
+
+```python
+s3.put_object2("mybucket", "report.csv", data, content_type="text/csv", metadata={"owner": "andrew", "run": "17"})
+s3.get_object3("mybucket", "report.csv", into=bytes).metadata   # {"owner": "andrew", "run": "17"}
+```
+
+Names and values must be ASCII; anything else is refused up front rather than failing at S3 as a signature mismatch.
+
 #### put_object (low-level)
 
 `put_object` returns a raw `(status, headers)` tuple. Conditional failures raise `PreconditionFailed`.

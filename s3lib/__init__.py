@@ -1174,6 +1174,7 @@ class Connection:
         charset: str | None = None,
         *,
         content_type: str | ContentTyper | None = None,
+        metadata: dict[str, str] | None = None,
         size: int | None = None,
         retries: int | None = None,
     ) -> "PutResult | None":
@@ -1204,6 +1205,11 @@ class Connection:
                 is appended. None (default) sends none and S3 records
                 binary/octet-stream, unless a charset is known, in which case
                 text/plain; charset=X is sent.
+            metadata: User metadata to store with the object, as plain names
+                without the x-amz-meta- prefix: {"owner": "andrew"}. Names and
+                values must be ASCII; S3 treats names case-insensitively and
+                hands them back lowercase, so they are sent lowercase. Read it
+                back with get_object3().metadata.
             size: Byte length of a stream that cannot be measured (pipe, socket).
                 Without it such a stream is spooled to a temp file, hashed and
                 sent with retries. With it the stream is sent directly, once,
@@ -1255,6 +1261,7 @@ class Connection:
                 if_match=if_match,
                 charset=charset,
                 content_type=content_type,
+                extra_headers=_metadata_headers(metadata) if metadata else None,
                 size=size,
                 retries=retries,
             )
@@ -2340,6 +2347,29 @@ def _same_charset(a: str, b: str) -> bool:
 def _header(headers: dict[str, str], name: str) -> str | None:
     """Case-insensitive header lookup."""
     return next((v for k, v in headers.items() if k.lower() == name.lower()), None)
+
+
+_META_PREFIX = "x-amz-meta-"
+
+
+def _metadata_headers(metadata: dict[str, str]) -> dict[str, str]:
+    """
+    Turn user metadata into x-amz-meta- headers, refusing what S3 would mangle
+    or reject: non-ASCII (fails as a signature mismatch), control characters,
+    names with whitespace or a colon, and names already carrying the prefix.
+    """
+    headers: dict[str, str] = {}
+    for name, value in metadata.items():
+        if not isinstance(name, str) or not isinstance(value, str):
+            raise TypeError(f"metadata names and values must be str: {name!r}: {value!r}")
+        if not name or not name.isascii() or any(c.isspace() or c == ":" for c in name):
+            raise ValueError(f"metadata name must be non-empty ASCII without whitespace or ':': {name!r}")
+        if name.lower().startswith(_META_PREFIX):
+            raise ValueError(f"metadata names are given without the {_META_PREFIX} prefix: {name!r}")
+        if not value.isascii() or not value.isprintable():
+            raise ValueError(f"metadata value for {name!r} must be printable ASCII: {value!r}")
+        headers[_META_PREFIX + name.lower()] = value
+    return headers
 
 
 def _check_into(into, charset: str | None) -> None:
