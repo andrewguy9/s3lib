@@ -26,7 +26,11 @@ from tempfile import TemporaryFile
 from stat import S_ISREG, ST_SIZE
 from sys import stderr
 from time import time
-from typing import IO, NamedTuple, TypedDict, cast, overload
+from dataclasses import dataclass, field
+from datetime import datetime
+from email.utils import parsedate_to_datetime
+from enum import Enum
+from typing import IO, Generic, NamedTuple, TypedDict, TypeVar, cast, overload
 from urllib.parse import quote
 from xml.etree.ElementTree import Element, SubElement, tostring
 from xml.etree.ElementTree import fromstring as parse
@@ -54,6 +58,9 @@ __all__ = [
     # results and payload types
     "S3ByteStream",
     "PutResult",
+    "GetResult",
+    "GetOutcome",
+    "Checksum",
     "DeleteOutcome",
     "CONTENT",
     "ContentTyper",
@@ -121,6 +128,76 @@ class DeleteOutcome(NamedTuple):
     deleted: bool
     code: str | None
     message: str | None
+
+
+class GetOutcome(Enum):
+    """What a get_object3() call did, in the caller's terms."""
+
+    DOWNLOADED = "downloaded"
+    UNCHANGED = "unchanged"  # if_none_match matched: you already have this version
+    CHANGED = "changed"  # if_match failed: the object is no longer the version you saw
+
+
+@dataclass(frozen=True)
+class Checksum:
+    """The checksum S3 holds for an object: algorithm (e.g. "SHA256"), base64
+    value, and type ("FULL_OBJECT", or "COMPOSITE" for a multipart upload,
+    which is not a hash of the bytes)."""
+
+    algorithm: str
+    value: str
+    type: str
+
+
+BodyT = TypeVar("BodyT")
+
+
+@dataclass(frozen=True)
+class GetResult(Generic[BodyT]):
+    """
+    Result of get_object3(): the body in the form asked for, and the object's
+    metadata as named fields instead of HTTP headers.
+
+    body:          S3ByteStream, bytes, str or the byte count written, per
+                   ``into``; None when a condition stopped the download.
+    outcome:       DOWNLOADED, UNCHANGED (if_none_match matched) or CHANGED
+                   (if_match failed). ``downloaded`` is the boolean form.
+    etag:          Without quotes; feed it back to if_match / if_none_match.
+    version_id:    On a versioned bucket, else None.
+    size:          Content-Length of what was sent: the whole object, or the
+                   range asked for.
+    content_type:  As stored, charset parameter included.
+    charset:       The charset parameter of content_type, or None.
+    last_modified: An aware datetime.
+    storage_class: "STANDARD" when S3 does not say.
+    metadata:      User metadata, the x-amz-meta- prefix removed.
+    checksum:      What S3 holds for the object, or None (ranges carry none).
+    verified:      True if the body was checked against ``checksum`` before
+                   this result was returned. False for the stream form, which
+                   verifies itself as it is read, and whenever there was
+                   nothing to check.
+    headers:       The raw response headers, for anything not lifted above.
+    request_id:    S3's request id, for support tickets.
+    """
+
+    body: BodyT | None
+    outcome: GetOutcome
+    etag: str | None
+    version_id: str | None
+    size: int | None
+    content_type: str | None
+    charset: str | None
+    last_modified: datetime | None
+    storage_class: str
+    metadata: dict[str, str]
+    checksum: Checksum | None
+    verified: bool
+    headers: dict[str, str] = field(repr=False)
+    request_id: str | None
+
+    @property
+    def downloaded(self) -> bool:
+        return self.outcome is GetOutcome.DOWNLOADED
 
 
 class ConnectionLifecycleError(Exception):
@@ -683,16 +760,7 @@ class Connection:
             with stream:
                 trailer_bytes = stream.read()
         """
-        text_sink = isinstance(into, io.TextIOBase)
-        if into not in (None, bytes, str) and not (
-            isinstance(into, PathLike) or text_sink or hasattr(into, "write")
-        ):
-            raise TypeError(
-                f"into must be None, bytes, str, a Path or a writable, not {into!r}"
-            )
-        if charset is not None and into is not str and not text_sink:
-            raise ValueError("charset= is only meaningful with into=str or a text writable")
-
+        _check_into(into, charset)
         response, resp_headers = self._s3_get_request(
             bucket,
             key,
@@ -702,6 +770,10 @@ class Connection:
         )
         if response is None:
             return (None, resp_headers)
+        return (self._deliver_body(response, resp_headers, into, charset, verify), resp_headers)
+
+    def _deliver_body(self, response: HTTPResponse, resp_headers: dict[str, str], into, charset, verify):
+        """Hand a GET's body over in the form ``into`` asks for (see get_object2)."""
 
         def _on_close():
             self._outstanding_response = None
@@ -716,21 +788,105 @@ class Connection:
         length = int(length_header) if length_header and length_header.isdigit() else None
         stream = S3ByteStream(response, on_close=_on_close, verifier=verifier, length=length)
         if into is None:
-            return (stream, resp_headers)
+            return stream
 
         # Everything below runs inside the stream's context: an error raised
         # before the body is read then closes the response without draining it.
         with stream:
             if into is bytes:
-                return (_read_all(stream), resp_headers)
+                return _read_all(stream)
             if into is str:
                 decode_with = _resolve_get_charset(resp_headers, charset)
-                return (_read_all(stream).decode(decode_with), resp_headers)
+                return _read_all(stream).decode(decode_with)
             if isinstance(into, PathLike):
-                return (_copy_to_path(stream, into), resp_headers)
+                return _copy_to_path(stream, into)
             if isinstance(into, io.TextIOBase):
-                return (_copy_to_text(stream, into, resp_headers, charset), resp_headers)
-            return (_copy_to(stream, cast("IO[bytes]", into)), resp_headers)
+                return _copy_to_text(stream, into, resp_headers, charset)
+            return _copy_to(stream, cast("IO[bytes]", into))
+
+    @overload
+    def get_object3(
+        self, bucket: str, key: str, *,
+        if_match: str | None = None, if_none_match: str | None = None,
+        byte_range: tuple[int | None, int | None] | None = None,
+        into: None = None, charset: str | None = None, verify: bool = True,
+    ) -> "GetResult[S3ByteStream]": ...
+
+    @overload
+    def get_object3(
+        self, bucket: str, key: str, *,
+        if_match: str | None = None, if_none_match: str | None = None,
+        byte_range: tuple[int | None, int | None] | None = None,
+        into: type[bytes], charset: str | None = None, verify: bool = True,
+    ) -> "GetResult[bytes]": ...
+
+    @overload
+    def get_object3(
+        self, bucket: str, key: str, *,
+        if_match: str | None = None, if_none_match: str | None = None,
+        byte_range: tuple[int | None, int | None] | None = None,
+        into: type[str], charset: str | None = None, verify: bool = True,
+    ) -> "GetResult[str]": ...
+
+    @overload
+    def get_object3(
+        self, bucket: str, key: str, *,
+        if_match: str | None = None, if_none_match: str | None = None,
+        byte_range: tuple[int | None, int | None] | None = None,
+        into: "PathLike[str] | IO[bytes] | IO[str]", charset: str | None = None, verify: bool = True,
+    ) -> "GetResult[int]": ...
+
+    def get_object3(
+        self,
+        bucket: str,
+        key: str,
+        *,
+        if_match: str | None = None,
+        if_none_match: str | None = None,
+        byte_range: tuple[int | None, int | None] | None = None,
+        into=None,
+        charset: str | None = None,
+        verify: bool = True,
+    ) -> "GetResult":
+        """
+        Download an object and describe it: a GetResult instead of (body, headers).
+
+        The body forms, conditions, byte ranges, charset rules and verification
+        are exactly those of get_object2(); see it for the details. What
+        changes is the answer: one object whose fields are the object's
+        metadata in the caller's terms (etag, size, content_type, charset,
+        last_modified, metadata, checksum, ...) rather than HTTP headers, and
+        whose ``outcome`` says which condition stopped a download instead of
+        a None that could mean either.
+
+        Examples:
+            r = conn.get_object3(bucket, key, into=str)
+            r.body, r.etag, r.content_type, r.charset, r.metadata
+
+            r = conn.get_object3(bucket, key, into=Path("local.bin"), if_none_match=etag)
+            if r.outcome is GetOutcome.UNCHANGED:
+                ...  # the file was not touched
+
+            r = conn.get_object3(bucket, key)        # stream; verifies itself on completion
+            with r.body:
+                for chunk in iter(lambda: r.body.read(1 << 20), b""):
+                    ...
+        """
+        _check_into(into, charset)
+        response, resp_headers, status = self._s3_get_response(
+            bucket, key, if_match, if_none_match, byte_range
+        )
+        if response is None:
+            outcome = GetOutcome.UNCHANGED if status == 304 else GetOutcome.CHANGED
+            body = None
+            verified = False
+        else:
+            outcome = GetOutcome.DOWNLOADED
+            body = self._deliver_body(response, resp_headers, into, charset, verify)
+            # A stream verifies itself as it is read; every other form was read
+            # in full above, so a verifier that existed has run.
+            verified = verify and into is not None and _verifier_for(resp_headers) is not None
+        return _get_result(body, outcome, resp_headers, verified)
 
     def get_object_url(self, bucket: str, key: str, proto="https") -> str:
         """get a public url for the object in the bucket."""
@@ -1199,6 +1355,21 @@ class Connection:
         Raises:
             S3Error: On unexpected HTTP status
         """
+        response, resp_headers, _status = self._s3_get_response(
+            bucket, key, if_match, if_none_match, byte_range, extra_headers
+        )
+        return (response, resp_headers)
+
+    def _s3_get_response(
+        self,
+        bucket: str,
+        key: str,
+        if_match: str | None = None,
+        if_none_match: str | None = None,
+        byte_range: tuple[int | None, int | None] | None = None,
+        extra_headers: dict[str, str] | None = None,
+    ) -> tuple[HTTPResponse | None, dict[str, str], int]:
+        """_s3_get_request with the status as well, so 304 and 412 can be told apart."""
         headers: dict[str, str] = dict(extra_headers) if extra_headers else {}
 
         # Request checksums in response headers
@@ -1229,12 +1400,13 @@ class Connection:
             # 412 Precondition Failed: if_match failed, object has changed.
             # Both have no body — consume to keep the connection clean.
             resp.read()
-            return (None, resp_headers)
+            self._outstanding_response = None
+            return (None, resp_headers, resp.status)
 
         if resp.status != expected_success:
             raise_http_resp_error(resp)
 
-        return (resp, resp_headers)
+        return (resp, resp_headers, resp.status)
 
     def _s3_head_request(self, bucket: str, key: str) -> tuple[int, list[tuple[str, str]]]:
         # Request checksums in response headers
@@ -2168,6 +2340,62 @@ def _same_charset(a: str, b: str) -> bool:
 def _header(headers: dict[str, str], name: str) -> str | None:
     """Case-insensitive header lookup."""
     return next((v for k, v in headers.items() if k.lower() == name.lower()), None)
+
+
+def _check_into(into, charset: str | None) -> None:
+    """Validate get_object2/3's into= and charset= arguments."""
+    text_sink = isinstance(into, io.TextIOBase)
+    if into not in (None, bytes, str) and not (
+        isinstance(into, PathLike) or text_sink or hasattr(into, "write")
+    ):
+        raise TypeError(f"into must be None, bytes, str, a Path or a writable, not {into!r}")
+    if charset is not None and into is not str and not text_sink:
+        raise ValueError("charset= is only meaningful with into=str or a text writable")
+
+
+def _checksum_from_headers(headers: dict[str, str]) -> Checksum | None:
+    for name, value in headers.items():
+        lname = name.lower()
+        if lname.startswith("x-amz-checksum-") and lname != "x-amz-checksum-type" and value:
+            return Checksum(
+                algorithm=lname[len("x-amz-checksum-"):].upper(),
+                value=value,
+                type=_header(headers, "x-amz-checksum-type") or "FULL_OBJECT",
+            )
+    return None
+
+
+def _get_result(body, outcome: GetOutcome, headers: dict[str, str], verified: bool) -> GetResult:
+    """Lift a GET's response headers into a GetResult."""
+    etag = _header(headers, "etag")
+    size = _header(headers, "content-length")
+    content_type = _header(headers, "content-type")
+    last_modified_header = _header(headers, "last-modified")
+    last_modified = None
+    if last_modified_header:
+        with suppress(TypeError, ValueError):
+            last_modified = parsedate_to_datetime(last_modified_header)
+    request_id, _ = request_ids(headers)
+    return GetResult(
+        body=body,
+        outcome=outcome,
+        etag=etag.strip('"') if etag else None,
+        version_id=_header(headers, "x-amz-version-id"),
+        size=int(size) if size and size.isdigit() else None,
+        content_type=content_type,
+        charset=_content_type_charset(content_type) if content_type else None,
+        last_modified=last_modified,
+        storage_class=_header(headers, "x-amz-storage-class") or "STANDARD",
+        metadata={
+            name[len("x-amz-meta-"):]: value
+            for name, value in headers.items()
+            if name.lower().startswith("x-amz-meta-")
+        },
+        checksum=_checksum_from_headers(headers),
+        verified=verified,
+        headers=headers,
+        request_id=request_id,
+    )
 
 
 def _copy_condition_headers(

@@ -415,6 +415,36 @@ os.replace(tmp_path, final_path)  # only reached for a verified body
 
 A body cut short in transit raises `s3lib.TruncatedBody`, also a `ValueError`, from `read()`, with or without a checksum to compare against. A stream that is not read to the end is not verified. Pass `verify=False` to skip the check.
 
+#### get_object3: the object described, not its headers
+
+`get_object3` takes the same arguments as `get_object2`, keyword-only, and returns one `GetResult` instead of a `(body, headers)` tuple. The body is in the form `into=` asks for; everything else is the object's metadata as named fields:
+
+```python
+r = s3.get_object3("mybucket", "config.json", into=str)
+r.body            # the text, decoded with the stored charset
+r.etag            # unquoted, ready for if_match / if_none_match
+r.size, r.content_type, r.charset, r.last_modified, r.storage_class
+r.metadata        # user metadata, {"owner": "andrew"}; the x-amz-meta- prefix removed
+r.checksum        # Checksum(algorithm="SHA256", value=..., type="FULL_OBJECT"), or None
+r.verified        # True: the body was checked against r.checksum before returning
+r.version_id, r.request_id
+r.headers         # the raw response headers, for anything not lifted
+```
+
+A condition that stops the download is reported in the caller's terms rather than as a `None` that could mean either:
+
+```python
+r = s3.get_object3("mybucket", "config.json", into=Path("config.json"), if_none_match=etag)
+if r.outcome is GetOutcome.UNCHANGED:   # you already have this version; the file was not touched
+    ...
+r = s3.get_object3("mybucket", "config.json", into=bytes, if_match=etag)
+if r.outcome is GetOutcome.CHANGED:     # no longer the version you saw
+    ...
+r.downloaded                            # the boolean form of outcome
+```
+
+With the default stream form, `r.body` is an `S3ByteStream` and `r.verified` is `False` because the check happens as the stream is read, as described above. `GetResult` is generic over the body type, so `get_object3(..., into=str)` is typed as `GetResult[str]`.
+
 #### get_object (low-level)
 
 `get_object` returns the raw `HTTPResponse`. Conditional responses (304, 412) are returned as status codes — no exception is raised.
