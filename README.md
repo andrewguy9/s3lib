@@ -177,6 +177,7 @@ s3put --guess-content-type mybucket report.json report.json  # from the key's ex
 Conditional uploads exit 3, and write nothing, when the condition does not hold:
 
 ```bash
+s3put --md5 "$(md5 -q big.bin)" mybucket big.bin big.bin  # S3 refuses a body that differs
 s3put --create-only mybucket lock lock               # 3 if it already exists
 s3put --if-match "$etag" mybucket config.json new.json  # 3 if it changed since you read it
 ```
@@ -191,6 +192,7 @@ Options:
 - `--content-type TYPE` - Content-Type to store with the object
 - `--guess-content-type` - Infer the Content-Type from the key's extension
 - `--charset CHARSET` - Record the text encoding of the bytes being sent
+- `--md5 HEX` - The body's MD5 as `md5 -q` prints it; S3 checks the received bytes and stores nothing on a mismatch (exit 1)
 - `--create-only` / `--if-match ETAG` - Conditional upload; quotes on the ETag are optional
 - `--json` - Structured output
 - `--http` - Use HTTP instead of HTTPS

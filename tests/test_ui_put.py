@@ -32,10 +32,11 @@ class _Capture:
     def __call__(self, method, bucket, key, args, headers, content, **kw):
         self.method, self.bucket, self.key = method, bucket, key
         self.headers = dict(headers)
+        self.kw = kw
         self.sent = content if isinstance(content, bytes) else content.read()
         resp = mock.Mock()
         resp.status = self.status
-        resp.reason = {200: "OK", 412: "Precondition Failed", 403: "Forbidden"}[self.status]
+        resp.reason = {200: "OK", 400: "Bad Request", 412: "Precondition Failed", 403: "Forbidden"}[self.status]
         resp.read.return_value = self.body
         resp.getheaders.return_value = self.resp_headers
         return resp
@@ -163,3 +164,47 @@ def test_s3put_dropped_flags_are_rejected(creds, tmp_path):
     for flag in (["--header", "A:b"], ["--no-checksum"]):
         with pytest.raises(SystemExit):
             s3lib.ui.put_main(flag + ["bucket", "key", path])
+
+
+def test_s3put_md5_reaches_the_request_as_the_raw_digest(creds, tmp_path):
+    """Content-MD5 itself is built one layer below the patched request, from this hint."""
+    from hashlib import md5
+
+    path = _file(tmp_path, RAW)
+    digest = md5(RAW).digest()
+    cap = _Capture()
+    with _patched(cap):
+        s3lib.ui.put_main(["--md5", digest.hex(), "bucket", "key", path])
+    assert cap.kw["md5_hint"] == digest
+    # Quoted, as an ETag copied from s3head would be, is accepted too.
+    cap = _Capture()
+    with _patched(cap):
+        s3lib.ui.put_main(["--md5", f'"{digest.hex()}"', "bucket", "key", path])
+    assert cap.kw["md5_hint"] == digest
+    cap = _Capture()
+    with _patched(cap):
+        s3lib.ui.put_main(["bucket", "key", path])
+    assert cap.kw.get("md5_hint") is None
+
+
+@pytest.mark.parametrize("bad", ["abc", "zz" * 16, "00" * 15, "00" * 17])
+def test_s3put_md5_that_is_not_32_hex_digits_is_a_usage_error(creds, tmp_path, capsys, bad):
+    path = _file(tmp_path, RAW)
+    with _patched(_Capture()), pytest.raises(SystemExit) as info:
+        s3lib.ui.put_main(["--md5", bad, "bucket", "key", path])
+    assert info.value.code == s3lib.ui.EXIT_USAGE
+    assert "32 hex digits" in capsys.readouterr().err
+
+
+def test_s3put_bad_digest_from_s3_exits_1_with_a_plain_message(creds, tmp_path, capsys):
+    path = _file(tmp_path, RAW)
+    body = (
+        b"<Error><Code>BadDigest</Code>"
+        b"<Message>The Content-MD5 you specified did not match what we received.</Message></Error>"
+    )
+    cap = _Capture(status=400, body=body)
+    with _patched(cap), pytest.raises(SystemExit) as info:
+        s3lib.ui.put_main(["--md5", "00" * 16, "bucket", "key", path])
+    assert info.value.code == s3lib.ui.EXIT_FAILURE
+    out, err = capsys.readouterr()
+    assert out == "" and err == "Not stored: the body did not match --md5\n"

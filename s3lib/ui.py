@@ -16,6 +16,7 @@ from . import (
     LIST_BUCKET_ATTRIBUTES,
     LIST_BUCKET_CHECKSUM_ATTRIBUTES,
     LIST_BUCKET_KEY,
+    BadDigest,
     ChecksumMismatch,
     Connection,
     NotFound,
@@ -486,18 +487,23 @@ Options:
     --guess-content-type    Infer the Content-Type from <object>'s extension.
     --charset=<charset>     Record the text encoding of the bytes being sent,
                             e.g. utf-8. Stored as the charset of the Content-Type.
+    --md5=<hex>             The body's MD5 as 32 hex digits, as md5 -q prints it.
+                            S3 checks the bytes it received against it and
+                            stores nothing if they differ.
     --create-only           Only upload if the object doesn't exist.
     --if-match=<etag>       Only upload if the object's ETag still matches.
     --json                  Print the result as one JSON object instead of the ETag.
     --http                  Use HTTP instead of HTTPS (useful in VPCs).
 
 On success the new object's ETag is printed on stdout, without quotes, ready
-for a later --if-match. With --json the line is instead an object with bucket,
+for a later --if-match. For a single-part upload the ETag is the body's MD5,
+so with --md5 it equals the value given. With --json the line is instead an object with bucket,
 key, etag, version_id, checksum (SHA-256, base64, or null for a file upload)
 and content_type.
 
 Exit status: 0 stored; 3 the object exists (--create-only) or has changed
-(--if-match) and nothing was written; 1 any other failure.
+(--if-match) and nothing was written; 1 any other failure, including a body
+that did not match --md5.
 
 <file> is streamed from disk. Without <file> the body is read from stdin and
 spooled to a temp file so it can be measured, hashed and retried; memory use
@@ -529,6 +535,17 @@ def put_main(argv=None) -> None:
             raise ValueError("--guess-content-type cannot be combined with --content-type")
         content_type = guess_content_type(key, b"")
 
+    md5_hint = None
+    if args.get("--md5"):
+        md5_hex = _etag_arg(args["--md5"]) or ""
+        try:
+            md5_hint = bytes.fromhex(md5_hex)
+        except ValueError:
+            md5_hint = b""
+        if len(md5_hint) != 16:
+            print(f"--md5 must be 32 hex digits, as md5 -q prints: {args['--md5']!r}", file=sys.stderr)
+            sys.exit(EXIT_USAGE)
+
     # A file is streamed from disk; stdin is handed to the library, which
     # spools it to a temp file so it can be measured, hashed and retried.
     source = open(file_path, "rb") if file_path is not None else nullcontext(get_input_fd(None))
@@ -545,7 +562,11 @@ def put_main(argv=None) -> None:
                 if_match=_etag_arg(args.get("--if-match")),
                 charset=args.get("--charset"),
                 content_type=content_type,
+                md5_hint=md5_hint,
             )
+        except BadDigest:
+            print("Not stored: the body did not match --md5", file=sys.stderr)
+            sys.exit(EXIT_FAILURE)
         except S3Error as e:
             print(str(e).splitlines()[0], file=sys.stderr)
             sys.exit(EXIT_FAILURE)
