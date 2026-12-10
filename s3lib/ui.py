@@ -1,3 +1,4 @@
+import os
 import sys
 from base64 import b64encode
 from contextlib import nullcontext
@@ -11,6 +12,7 @@ from docopt import docopt
 from safeoutput import open as safeopen
 
 from . import (
+    LIST_BUCKET_ALL_ATTRIBUTES,
     LIST_BUCKET_ATTRIBUTES,
     LIST_BUCKET_CHECKSUM_ATTRIBUTES,
     LIST_BUCKET_KEY,
@@ -75,7 +77,13 @@ Options:
     --mark=<mark>       Starting point for enumeration.
     --prefix=<prefix>   Prefix to match on.
     --batch=<batch>     Batch size for s3 queries [default: 1000].
+    --json              One JSON object per line with every field S3 returned.
     --http              Use HTTP instead of HTTPS (useful in VPCs).
+
+Without --fields each line is the key. With --fields the chosen fields are
+tab-separated, in the order given; ETag is printed without its quotes, like
+every other command. Keys may contain tabs and newlines, which the
+tab-separated form cannot represent; use --json when that matters.
 
 Available fields:
     Standard: {LIST_BUCKET_ATTRIBUTES_STR}
@@ -83,41 +91,10 @@ Available fields:
 
     Note: List only returns ChecksumAlgorithm and ChecksumType.
           Use s3head to get actual checksum values (SHA256, CRC64NVME, etc).
+
+Exit status: 0; 1 on an S3 error or when the reader closed the pipe early
+(s3ls bucket | head); 2 for an unknown field.
 """
-
-
-def ls_main(argv=None) -> None:
-    args = docopt(LS_USAGE, argv)
-    (access_id, secret_key) = load_creds(args.get("--creds"))
-    use_ssl = not args.get("--http")
-    with (
-        Connection(
-            access_id,
-            secret_key,
-            args.get("--host"),
-            args.get("--port"),
-            use_ssl=use_ssl,
-        ) as s3,
-        safeopen(args.get("--output")) as outfile,
-    ):
-        bucket = args.get("<bucket>")
-        if bucket:
-            objs = s3.list_bucket2(
-                bucket,
-                start=args.get("--mark"),
-                prefix=args.get("--prefix"),
-                batch_size=args.get("--batch"),
-            )
-            fields = args.get("<field>") or [LIST_BUCKET_KEY]
-            for obj in objs:
-                #  Use empty string for missing fields (e.g., checksums not present)
-                selected = [obj.get(field) or "" for field in fields]
-                print("\t".join(selected), file=outfile)
-        else:
-            buckets = s3.list_buckets()
-            for bucket in buckets:
-                print(bucket, file=outfile)
-
 
 # Exit statuses shared by the commands. 1 is any failure; 3 says a condition
 # the caller asked for stopped the transfer, so scripts can tell a lost race
@@ -125,6 +102,81 @@ def ls_main(argv=None) -> None:
 EXIT_FAILURE = 1
 EXIT_USAGE = 2
 EXIT_CONDITION = 3
+
+
+def _ls_record(obj: dict[str, str | None]) -> dict:
+    """A listed object's fields as a script wants them: ETag unquoted, Size an int."""
+    record: dict = dict(obj)
+    if record.get("ETag"):
+        record["ETag"] = record["ETag"].strip('"')
+    size = record.get("Size")
+    if isinstance(size, str) and size.isdigit():
+        record["Size"] = int(size)
+    return record
+
+
+def _exit_on_broken_pipe() -> None:
+    """The reader went away (s3ls bucket | head). Leave quietly: point stdout at
+    /dev/null so the interpreter's final flush does not complain, and exit 1."""
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+    except (OSError, ValueError, AttributeError):
+        pass
+    sys.exit(EXIT_FAILURE)
+
+
+def ls_main(argv=None) -> None:
+    args = docopt(LS_USAGE, argv)
+    (access_id, secret_key) = load_creds(args.get("--creds"))
+    use_ssl = not args.get("--http")
+    fields: list[str] = args.get("<field>") or [LIST_BUCKET_KEY]
+    unknown = [f for f in fields if f not in LIST_BUCKET_ALL_ATTRIBUTES]
+    if unknown:
+        print(
+            f"Unknown field(s): {', '.join(unknown)}. "
+            f"Available: {', '.join(LIST_BUCKET_ALL_ATTRIBUTES)}",
+            file=sys.stderr,
+        )
+        sys.exit(EXIT_USAGE)
+
+    try:
+        with (
+            Connection(
+                access_id,
+                secret_key,
+                args.get("--host"),
+                args.get("--port"),
+                use_ssl=use_ssl,
+            ) as s3,
+            safeopen(args.get("--output")) as outfile,
+        ):
+            bucket = args.get("<bucket>")
+            if bucket:
+                objs = s3.list_bucket2(
+                    bucket,
+                    start=args.get("--mark"),
+                    prefix=args.get("--prefix"),
+                    batch_size=int(args["--batch"]),
+                )
+                for obj in objs:
+                    record = _ls_record(obj)
+                    if args.get("--json"):
+                        print(dumps(record), file=outfile)
+                    else:
+                        # Empty string for a field S3 did not send (e.g. no checksum);
+                        # a Size of 0 is still "0".
+                        cells = ["" if record.get(f) is None else str(record[f]) for f in fields]
+                        print("\t".join(cells), file=outfile)
+            else:
+                for name in s3.list_buckets():
+                    print(name, file=outfile)
+    except S3Error as e:
+        print(str(e).splitlines()[0], file=sys.stderr)
+        sys.exit(EXIT_FAILURE)
+    except BrokenPipeError:
+        _exit_on_broken_pipe()
+
 
 GET_USAGE = """
 s3get -- Program reads an object in an s3 bucket.

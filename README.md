@@ -51,25 +51,26 @@ List all buckets:
 s3ls
 ```
 
-List objects in a bucket:
+List objects in a bucket, one key per line, however many there are:
 
 ```bash
 s3ls mybucket
-```
-
-List with prefix filter:
-
-```bash
 s3ls mybucket --prefix logs/2024/
 ```
 
-List with custom fields:
+Choose fields. They come tab-separated in the order given, with the ETag unquoted like every other command prints it:
 
 ```bash
-s3ls mybucket --fields Key Size LastModified
+s3ls mybucket --fields Key Size ETag
 ```
 
-Available fields: Key, LastModified, ETag, Size, StorageClass
+One JSON object per line with every field S3 returned. Keys may contain tabs and newlines, which only this form can carry:
+
+```bash
+s3ls --json mybucket
+```
+
+Available fields: Key, LastModified, ETag, Size, StorageClass, ChecksumAlgorithm, ChecksumType. A misspelled field is an error, not an empty column.
 
 Options:
 
@@ -80,6 +81,10 @@ Options:
 - `--mark MARKER` - Start listing from this key
 - `--prefix PREFIX` - Filter by prefix
 - `--batch SIZE` - Batch size for API calls (default: 1000)
+- `--json` - One JSON object per line
+- `--http` - Use HTTP instead of HTTPS
+
+Exit status: 0; 1 on an S3 error or when the reader closes the pipe early (`s3ls mybucket | head`); 2 for an unknown field.
 
 ### s3get - Download objects
 
