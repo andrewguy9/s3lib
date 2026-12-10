@@ -1041,6 +1041,7 @@ class Connection:
         *,
         content_type: str | None = None,
         charset: str | None = None,
+        metadata: dict[str, str] | None = None,
         src_if_match: str | None = None,
         src_if_none_match: str | None = None,
         if_none_match: bool = False,
@@ -1050,12 +1051,14 @@ class Connection:
         Copy an object, returning a PutResult for the destination like put_object2.
 
         The copy keeps the source's metadata (Content-Type, charset and user
-        metadata) unless ``content_type`` or ``charset`` is given, in which
-        case the destination's metadata is replaced by exactly that
-        Content-Type and nothing else is carried over: S3's directive is
-        all-or-nothing. ``charset`` alone gives ``text/plain; charset=X``;
-        with ``content_type`` it is appended, and must agree with any charset
-        already in it.
+        metadata) unless ``content_type``, ``charset`` or ``metadata`` is
+        given, in which case the destination's metadata is replaced by exactly
+        what was given and nothing else is carried over: S3's directive is
+        all-or-nothing. So ``metadata=`` alone leaves the copy with no
+        Content-Type; pass ``content_type=`` with it to keep one. ``charset``
+        alone gives ``text/plain; charset=X``; with ``content_type`` it is
+        appended, and must agree with any charset already in it. ``metadata``
+        follows put_object2's rules: plain names, ASCII, sent lowercase.
 
         The conditions are those of copy_object(). When one does not hold,
         None is returned and nothing is written, as put_object2 does; the
@@ -1066,9 +1069,12 @@ class Connection:
             checksum S3 recorded for it, or None if a condition stopped the copy.
         """
         headers: dict[str, str] = {}
-        if content_type is not None or charset is not None:
+        if content_type is not None or charset is not None or metadata is not None:
             directive = "REPLACE"
-            headers["Content-Type"] = _content_type_with_charset(content_type, charset)
+            if content_type is not None or charset is not None:
+                headers["Content-Type"] = _content_type_with_charset(content_type, charset)
+            if metadata:
+                headers.update(_metadata_headers(metadata))
         else:
             directive = "COPY"
         headers, conditions = _copy_condition_headers(

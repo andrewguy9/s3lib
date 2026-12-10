@@ -233,6 +233,30 @@ def test_copy_object2_content_type_replaces_metadata(kwargs, expected):
     assert captured["headers"]["Content-Type"] == expected
 
 
+def test_copy_object2_metadata_replaces_and_is_sent_lowercase():
+    captured, _ = _capture_copy2(metadata={"Owner": "andrew"})
+    assert captured["headers"]["x-amz-metadata-directive"] == "REPLACE"
+    assert captured["headers"]["x-amz-meta-owner"] == "andrew"
+    assert "Content-Type" not in captured["headers"]  # metadata alone: no Content-Type on the copy
+
+
+def test_copy_object2_metadata_with_content_type_sends_both():
+    captured, _ = _capture_copy2(content_type="text/csv", metadata={"run": "17"})
+    assert captured["headers"]["Content-Type"] == "text/csv"
+    assert captured["headers"]["x-amz-meta-run"] == "17"
+
+
+def test_copy_object2_empty_metadata_still_replaces():
+    captured, _ = _capture_copy2(metadata={})
+    assert captured["headers"]["x-amz-metadata-directive"] == "REPLACE"
+    assert not [h for h in captured["headers"] if h.startswith("x-amz-meta-")]
+
+
+def test_copy_object2_bad_metadata_is_refused_before_the_request():
+    with pytest.raises(ValueError, match="printable ASCII"):
+        _capture_copy2(metadata={"city": "Zürich"})
+
+
 def test_copy_object2_charset_disagreeing_with_content_type_raises():
     with pytest.raises(ValueError, match="disagrees"):
         _capture_copy2(content_type="text/csv; charset=latin-1", charset="utf-8")
@@ -259,6 +283,10 @@ def test_s3_copy_object2_round_trip():
             r = conn.copy_object2(BUCKET, src, BUCKET, dst, content_type="text/csv", charset="utf-8")
             assert r and r["etag"] == put["etag"]
             assert dict(conn.head_object(BUCKET, dst))["Content-Type"] == "text/csv; charset=utf-8"
+            r = conn.copy_object2(BUCKET, src, BUCKET, dst, content_type="text/csv", metadata={"Owner": "andrew"})
+            assert r
+            got = conn.get_object3(BUCKET, dst, into=bytes)
+            assert got.metadata == {"owner": "andrew"} and got.content_type == "text/csv"
             assert conn.copy_object2(BUCKET, src, BUCKET, dst, src_if_match="stale") is None
             assert conn.copy_object2(BUCKET, src, BUCKET, dst, if_none_match=True) is None
         finally:

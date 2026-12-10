@@ -656,6 +656,10 @@ with Connection(access_id, secret) as s3:
     # Content-Type alone (S3's directive is all-or-nothing); otherwise it is kept.
     s3.copy_object2("b", "src", "b", "dst", content_type="text/csv", charset="utf-8")
 
+    # metadata= also replaces: S3's directive is all-or-nothing, so give the
+    # Content-Type too or the copy has none
+    s3.copy_object2("b", "src", "b", "dst", content_type="text/csv", metadata={"owner": "andrew"})
+
     # Delete one object
     s3.delete_object("mybucket", "file.txt")
 
