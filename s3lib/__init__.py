@@ -867,29 +867,69 @@ class Connection:
 
         Returns (status, headers) where headers is a list of (name, value) pairs.
         """
-        if headers is None:
-            directive = "COPY"
-            headers = {}
-        else:
-            directive = "REPLACE"
-            headers = dict(headers)
-        conditions = []
-        if src_if_match:
-            headers["x-amz-copy-source-if-match"] = f'"{src_if_match}"'
-            conditions.append(f"src_if_match={src_if_match!r}")
-        if src_if_none_match:
-            headers["x-amz-copy-source-if-none-match"] = f'"{src_if_none_match}"'
-            conditions.append(f"src_if_none_match={src_if_none_match!r}")
-        if if_none_match:
-            headers["If-None-Match"] = "*"
-            conditions.append("if_none_match=True")
-        if if_match:
-            headers["If-Match"] = f'"{if_match}"'
-            conditions.append(f"if_match={if_match!r}")
-        (status, resp_headers) = self._s3_copy_request(
+        directive = "COPY" if headers is None else "REPLACE"
+        headers, conditions = _copy_condition_headers(
+            dict(headers or {}), src_if_match, src_if_none_match, if_none_match, if_match
+        )
+        (status, resp_headers, _body) = self._s3_copy_request(
             src_bucket, src_key, dst_bucket, dst_key, headers, directive, conditions
         )
         return (status, resp_headers)
+
+    def copy_object2(
+        self,
+        src_bucket: str,
+        src_key: str,
+        dst_bucket: str,
+        dst_key: str,
+        *,
+        content_type: str | None = None,
+        charset: str | None = None,
+        src_if_match: str | None = None,
+        src_if_none_match: str | None = None,
+        if_none_match: bool = False,
+        if_match: str | None = None,
+    ) -> "PutResult | None":
+        """
+        Copy an object, returning a PutResult for the destination like put_object2.
+
+        The copy keeps the source's metadata (Content-Type, charset and user
+        metadata) unless ``content_type`` or ``charset`` is given, in which
+        case the destination's metadata is replaced by exactly that
+        Content-Type and nothing else is carried over: S3's directive is
+        all-or-nothing. ``charset`` alone gives ``text/plain; charset=X``;
+        with ``content_type`` it is appended, and must agree with any charset
+        already in it.
+
+        The conditions are those of copy_object(). When one does not hold,
+        None is returned and nothing is written, as put_object2 does; the
+        destination no longer existing under ``if_match`` raises NoSuchKey.
+
+        Returns:
+            PutResult with the destination's etag, version_id and the
+            checksum S3 recorded for it, or None if a condition stopped the copy.
+        """
+        headers: dict[str, str] = {}
+        if content_type is not None or charset is not None:
+            directive = "REPLACE"
+            headers["Content-Type"] = _content_type_with_charset(content_type, charset)
+        else:
+            directive = "COPY"
+        headers, conditions = _copy_condition_headers(
+            headers, src_if_match, src_if_none_match, if_none_match, if_match
+        )
+        try:
+            (_status, resp_headers, body) = self._s3_copy_request(
+                src_bucket, src_key, dst_bucket, dst_key, headers, directive, conditions
+            )
+        except PreconditionFailed:
+            return None
+        etag, checksum = _parse_copy_result(body)
+        return PutResult(
+            etag=etag,
+            version_id=_header(dict(resp_headers), "x-amz-version-id"),
+            checksum=checksum,
+        )
 
     def put_object(
         self,
@@ -1243,7 +1283,7 @@ class Connection:
         headers: dict[str, str],
         directive: str,
         conditions: list[str] | None = None,
-    ) -> tuple[int, list[tuple[str, str]]]:
+    ) -> tuple[int, list[tuple[str, str]], bytes]:
         headers["x-amz-copy-source"] = f"/{src_bucket}/{src_key}"
         headers["x-amz-metadata-directive"] = directive
         resp = self._s3_request("PUT", dst_bucket, dst_key, {}, headers, b"")
@@ -1259,9 +1299,9 @@ class Connection:
             )
         if resp.status != OK:
             raise_http_resp_error(resp)
-        resp.read()  # NOTE: Should be zero size response. Required to reset the connection.
+        body = resp.read()  # <CopyObjectResult> with the destination's ETag and checksum
         self._outstanding_response = None  # Response consumed
-        return (resp.status, resp.getheaders())
+        return (resp.status, resp.getheaders(), body)
 
     def _s3_put_request(
         self,
@@ -2130,6 +2170,48 @@ def _header(headers: dict[str, str], name: str) -> str | None:
     return next((v for k, v in headers.items() if k.lower() == name.lower()), None)
 
 
+def _copy_condition_headers(
+    headers: dict[str, str],
+    src_if_match: str | None,
+    src_if_none_match: str | None,
+    if_none_match: bool,
+    if_match: str | None,
+) -> tuple[dict[str, str], list[str]]:
+    """Add CopyObject's four ETag conditions to headers; also return them
+    spelled out for the PreconditionFailed message."""
+    conditions = []
+    if src_if_match:
+        headers["x-amz-copy-source-if-match"] = f'"{src_if_match}"'
+        conditions.append(f"src_if_match={src_if_match!r}")
+    if src_if_none_match:
+        headers["x-amz-copy-source-if-none-match"] = f'"{src_if_none_match}"'
+        conditions.append(f"src_if_none_match={src_if_none_match!r}")
+    if if_none_match:
+        headers["If-None-Match"] = "*"
+        conditions.append("if_none_match=True")
+    if if_match:
+        headers["If-Match"] = f'"{if_match}"'
+        conditions.append(f"if_match={if_match!r}")
+    return headers, conditions
+
+
+def _content_type_with_charset(content_type: str | None, charset: str | None) -> str:
+    """The Content-Type to store for an explicit content_type and/or charset,
+    with the same rules as a put: charset alone means text/plain; a charset
+    already in content_type must agree with the one given."""
+    if content_type is None:
+        assert charset is not None
+        return f"text/plain; charset={charset}"
+    if charset is None:
+        return content_type
+    existing = _content_type_charset(content_type)
+    if existing is None:
+        return f"{content_type}; charset={charset}"
+    if existing.lower() != charset.lower():
+        raise ValueError(f"charset={charset!r} disagrees with Content-Type {content_type!r}")
+    return content_type
+
+
 class _Verifier:
     """Hashes a body as it streams past and compares it to S3's checksum."""
 
@@ -2486,6 +2568,21 @@ def _parse_list_response(xml: bytes) -> tuple[list[dict[str, str | None]], str |
 
 
 API_VERSION = "http://s3.amazonaws.com/doc/2006-03-01/"
+
+
+def _parse_copy_result(xml: bytes) -> tuple[str, str | None]:
+    """Parse a <CopyObjectResult>: (ETag without quotes, checksum value or None)."""
+    root = parse(xml)
+    ns = f"{{{API_VERSION}}}"
+    etag_elem = root.find(f"{ns}ETag")
+    etag = (etag_elem.text or "").strip('"') if etag_elem is not None else ""
+    checksum = None
+    for child in root:
+        tag = child.tag.removeprefix(ns)
+        if tag.startswith("Checksum") and tag != "ChecksumType" and child.text:
+            checksum = child.text
+            break
+    return etag, checksum
 
 
 def _parse_get_service_response(xml: bytes) -> list[str]:

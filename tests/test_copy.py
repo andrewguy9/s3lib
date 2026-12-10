@@ -174,3 +174,93 @@ def test_s3_conditional_copy():
         finally:
             conn.delete_object(BUCKET, src)
             conn.delete_object(BUCKET, dst)
+
+
+# --- copy_object2 ------------------------------------------------------------------
+
+COPY_RESULT = (
+    b'<?xml version="1.0" encoding="UTF-8"?>\n<CopyObjectResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
+    b"<LastModified>2026-12-10T00:49:47.000Z</LastModified>"
+    b'<ETag>"5d41402abc4b2a76b9719d911017c592"</ETag>'
+    b"<ChecksumSHA256>LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=</ChecksumSHA256>"
+    b"<ChecksumType>FULL_OBJECT</ChecksumType></CopyObjectResult>"
+)
+
+
+def _capture_copy2(status=200, body=COPY_RESULT, resp_headers=(), **kwargs):
+    conn = Connection("someaccess", b"somesecret")
+    captured = {}
+
+    def fake_request(method, bucket, key, args, req_headers, content, **kw):
+        captured.update(method=method, bucket=bucket, key=key, headers=dict(req_headers))
+        resp = mock.Mock()
+        resp.status = status
+        resp.reason = "OK" if status == 200 else "Precondition Failed"
+        resp.getheaders.return_value = list(resp_headers)
+        resp.read.return_value = body
+        return resp
+
+    conn._s3_request = fake_request
+    result = conn.copy_object2("src", "a.txt", "dst", "b.txt", **kwargs)
+    return captured, result
+
+
+def test_copy_object2_returns_a_put_result_from_the_body():
+    captured, result = _capture_copy2(resp_headers=[("x-amz-version-id", "v3")])
+    assert captured["headers"]["x-amz-metadata-directive"] == "COPY"
+    assert result == {
+        "etag": "5d41402abc4b2a76b9719d911017c592",
+        "version_id": "v3",
+        "checksum": "LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=",
+    }
+
+
+def test_copy_object2_without_checksum_or_version():
+    body = b'<CopyObjectResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><ETag>"e"</ETag></CopyObjectResult>'
+    _, result = _capture_copy2(body=body)
+    assert result == {"etag": "e", "version_id": None, "checksum": None}
+
+
+@pytest.mark.parametrize("kwargs, expected", [
+    ({"content_type": "audio/mpeg"}, "audio/mpeg"),
+    ({"charset": "utf-8"}, "text/plain; charset=utf-8"),
+    ({"content_type": "text/csv", "charset": "utf-8"}, "text/csv; charset=utf-8"),
+    ({"content_type": "text/csv; charset=UTF-8", "charset": "utf-8"}, "text/csv; charset=UTF-8"),
+])
+def test_copy_object2_content_type_replaces_metadata(kwargs, expected):
+    captured, _ = _capture_copy2(**kwargs)
+    assert captured["headers"]["x-amz-metadata-directive"] == "REPLACE"
+    assert captured["headers"]["Content-Type"] == expected
+
+
+def test_copy_object2_charset_disagreeing_with_content_type_raises():
+    with pytest.raises(ValueError, match="disagrees"):
+        _capture_copy2(content_type="text/csv; charset=latin-1", charset="utf-8")
+
+
+def test_copy_object2_failed_condition_returns_none():
+    body = b"<Error><Code>PreconditionFailed</Code><Condition>If-Match</Condition></Error>"
+    captured, result = _capture_copy2(status=412, body=body, if_match="abc", src_if_match="s")
+    assert result is None
+    assert captured["headers"]["If-Match"] == '"abc"'
+    assert captured["headers"]["x-amz-copy-source-if-match"] == '"s"'
+
+
+def test_s3_copy_object2_round_trip():
+    access_id, secret_key = _creds()
+    src, dst = "test_copy2_src", "test_copy2_dst"
+    with s3lib.Connection(access_id, secret_key) as conn:
+        try:
+            put = conn.put_object2(BUCKET, src, b"hello", content_type="text/plain")
+            assert put
+            r = conn.copy_object2(BUCKET, src, BUCKET, dst)
+            assert r and r["etag"] == put["etag"] and r["checksum"] == put["checksum"]
+            assert dict(conn.head_object(BUCKET, dst))["Content-Type"] == "text/plain"
+            r = conn.copy_object2(BUCKET, src, BUCKET, dst, content_type="text/csv", charset="utf-8")
+            assert r and r["etag"] == put["etag"]
+            assert dict(conn.head_object(BUCKET, dst))["Content-Type"] == "text/csv; charset=utf-8"
+            assert conn.copy_object2(BUCKET, src, BUCKET, dst, src_if_match="stale") is None
+            assert conn.copy_object2(BUCKET, src, BUCKET, dst, if_none_match=True) is None
+        finally:
+            conn.delete_object(BUCKET, src)
+            conn.delete_object(BUCKET, dst)

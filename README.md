@@ -590,6 +590,14 @@ with Connection(access_id, secret) as s3:
     s3.copy_object("b", "src", "b", "dst", if_none_match=True)      # create dst only if absent
     s3.copy_object("b", "src", "b", "dst", if_match=dst_etag)       # replace dst only if unchanged
 
+    # copy_object2 returns a PutResult for the destination, like put_object2,
+    # and returns None instead of raising when a condition does not hold.
+    r = s3.copy_object2("bucket1", "src.txt", "bucket2", "dst.txt")
+    r["etag"], r["version_id"], r["checksum"]
+    # content_type= or charset= replaces the destination's metadata with that
+    # Content-Type alone (S3's directive is all-or-nothing); otherwise it is kept.
+    s3.copy_object2("b", "src", "b", "dst", content_type="text/csv", charset="utf-8")
+
     # Delete one object
     s3.delete_object("mybucket", "file.txt")
 
