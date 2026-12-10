@@ -45,6 +45,8 @@ from .errors import (  # noqa: F401  re-exported
     NoSuchBucket,
     AccessDenied,
     BadDigest,
+    BodyMismatch,
+    Sha256Mismatch,
     PreconditionFailed,
     precondition_failed_from_response,
     request_ids,
@@ -79,6 +81,8 @@ __all__ = [
     "NoSuchBucket",
     "AccessDenied",
     "BadDigest",
+    "BodyMismatch",
+    "Sha256Mismatch",
     "PreconditionFailed",
     "ChecksumMismatch",
     "TruncatedBody",
@@ -1208,7 +1212,12 @@ class Connection:
             key: Object key
             data: Data to upload: bytes, a binary stream, a pathlib.Path (opened
                 and closed for you), or text (str or text-mode file; see charset)
-            sha256_hint: Pre-calculated SHA256 digest as bytes to skip recalculation
+            sha256_hint: The body's SHA-256 digest as 32 bytes. Used to sign the
+                request and, unless checksum_algorithm says otherwise, sent as
+                the object's checksum too, so S3 verifies the body it received
+                (raising Sha256Mismatch and storing nothing on a difference),
+                records the digest, and get_object2/3 verify downloads against
+                it. The way to get a confirmed checksum on a stream.
             md5_hint: The body's MD5 digest as 16 bytes, sent as Content-MD5 so
                 S3 verifies the body it received and raises BadDigest on a
                 mismatch instead of storing it. This is the only end-to-end
@@ -1654,9 +1663,11 @@ class Connection:
     ) -> tuple[int, list[tuple[str, str]]]:
         """Second half of _s3_put_request: content is measured and in wire form."""
         # Determine which checksum algorithm to use.
-        # Default to SHA256 for bytes — best effort, no error if not possible.
+        # Default to SHA256 for bytes, and whenever the caller supplied the
+        # digest: a hint on a stream would otherwise only sign the request,
+        # leaving S3 to record its own CRC rather than the SHA-256 we hold.
         user_requested_algo = checksum_algorithm is not None
-        if checksum_algorithm is None and isinstance(content, bytes):
+        if checksum_algorithm is None and (isinstance(content, bytes) or sha256_hint is not None):
             checksum_algorithm = "SHA256"
 
         if checksum_algorithm:

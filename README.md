@@ -178,11 +178,12 @@ Conditional uploads exit 3, and write nothing, when the condition does not hold:
 
 ```bash
 s3put --md5 "$(md5 -q big.bin)" mybucket big.bin big.bin  # S3 refuses a body that differs
+s3put --sha256 "$(shasum -a 256 big.bin | cut -d' ' -f1)" mybucket big.bin big.bin  # refused if different, and recorded
 s3put --create-only mybucket lock lock               # 3 if it already exists
 s3put --if-match "$etag" mybucket config.json new.json  # 3 if it changed since you read it
 ```
 
-`--json` prints one object instead of the ETag: `bucket`, `key`, `etag`, `version_id`, `checksum` (the SHA-256 S3 confirmed, or `null` for a file upload) and `content_type`.
+`--json` prints one object instead of the ETag: `bucket`, `key`, `etag`, `version_id`, `checksum` (the SHA-256 S3 confirmed, or `null` for a file upload without `--sha256`) and `content_type`.
 
 Options:
 
@@ -193,6 +194,7 @@ Options:
 - `--guess-content-type` - Infer the Content-Type from the key's extension
 - `--charset CHARSET` - Record the text encoding of the bytes being sent
 - `--md5 HEX` - The body's MD5 as `md5 -q` prints it; S3 checks the received bytes and stores nothing on a mismatch (exit 1)
+- `--sha256 HEX` - The body's SHA-256 as `shasum -a 256` prints it; checked the same way and recorded as the object's checksum
 - `--create-only` / `--if-match ETAG` - Conditional upload; quotes on the ETag are optional
 - `--json` - Structured output
 - `--http` - Use HTTP instead of HTTPS
@@ -597,7 +599,7 @@ s3.get_object3("mybucket", "report.csv", into=bytes).metadata   # {"owner": "and
 
 Names and values must be ASCII; anything else is refused up front rather than failing at S3 as a signature mismatch.
 
-A stream is uploaded in one pass, so the library cannot hash it and S3 cannot check it. If you already know the body's MD5, as a content-addressed store does, pass it and S3 verifies the bytes it received, refusing a mismatch with `BadDigest` instead of storing it:
+A stream is uploaded in one pass, so the library cannot hash it and S3 cannot check it. If you already know the body's digest, as a content-addressed store does, pass it and S3 verifies the bytes it received, refusing a mismatch with `BadDigest` (MD5) or `Sha256Mismatch` instead of storing it. A `sha256_hint` is also recorded as the object's checksum, which downloads are verified against:
 
 ```python
 with open(path, "rb") as f:
@@ -701,7 +703,9 @@ A failed S3 request raises `s3lib.S3Error`, which carries `status`, `reason`, S3
 | `NoSuchBucket` | the bucket does not exist (404) |
 | `NotFound` | base of the two above; a HEAD 404 raises this, since HEAD responses have no body to say which |
 | `AccessDenied` | the credentials may not do this (403) |
-| `BadDigest` | the body did not match the `md5_hint` sent as Content-MD5 (400); nothing was stored |
+| `BodyMismatch` | the body S3 received did not match a digest the request claimed (400); nothing was stored |
+| `BadDigest` | `BodyMismatch` for `md5_hint`, sent as Content-MD5 |
+| `Sha256Mismatch` | `BodyMismatch` for `sha256_hint`; S3's code is `XAmzContentSHA256Mismatch` |
 | `PreconditionFailed` | a conditional put, copy or delete did not hold (412); `.condition` names the header S3 says failed |
 | `S3Error` | anything else; check `.code` |
 

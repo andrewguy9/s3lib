@@ -118,8 +118,18 @@ class AccessDenied(S3Error):
     """HTTP 403: the credentials may not do this."""
 
 
-class BadDigest(S3Error):
-    """HTTP 400: the body did not match the Content-MD5 sent; nothing was stored."""
+class BodyMismatch(S3Error):
+    """HTTP 400: the body S3 received did not match a digest the request claimed
+    for it; nothing was stored. Which digest is the subclass."""
+
+
+class BadDigest(BodyMismatch):
+    """The body did not match the Content-MD5 sent (md5_hint)."""
+
+
+class Sha256Mismatch(BodyMismatch):
+    """The body did not match the x-amz-content-sha256 sent (sha256_hint).
+    S3's code is XAmzContentSHA256Mismatch."""
 
 
 class PreconditionFailed(S3Error):
@@ -172,6 +182,7 @@ _BY_CODE: dict[str, type[S3Error]] = {
     "NoSuchBucket": NoSuchBucket,
     "AccessDenied": AccessDenied,
     "BadDigest": BadDigest,
+    "XAmzContentSHA256Mismatch": Sha256Mismatch,
     "PreconditionFailed": PreconditionFailed,
 }
 _BY_STATUS: dict[int, type[S3Error]] = {

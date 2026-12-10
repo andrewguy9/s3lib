@@ -17,6 +17,7 @@ from . import (
     LIST_BUCKET_CHECKSUM_ATTRIBUTES,
     LIST_BUCKET_KEY,
     BadDigest,
+    BodyMismatch,
     ChecksumMismatch,
     Connection,
     NotFound,
@@ -490,6 +491,9 @@ Options:
     --md5=<hex>             The body's MD5 as 32 hex digits, as md5 -q prints it.
                             S3 checks the bytes it received against it and
                             stores nothing if they differ.
+    --sha256=<hex>          The body's SHA-256 as 64 hex digits, as shasum -a 256
+                            prints it. Checked like --md5, and also recorded as
+                            the object's checksum, which s3get verifies.
     --create-only           Only upload if the object doesn't exist.
     --if-match=<etag>       Only upload if the object's ETag still matches.
     --json                  Print the result as one JSON object instead of the ETag.
@@ -498,12 +502,13 @@ Options:
 On success the new object's ETag is printed on stdout, without quotes, ready
 for a later --if-match. For a single-part upload the ETag is the body's MD5,
 so with --md5 it equals the value given. With --json the line is instead an object with bucket,
-key, etag, version_id, checksum (SHA-256, base64, or null for a file upload)
+key, etag, version_id, checksum (SHA-256, base64; null for a file upload
+without --sha256)
 and content_type.
 
 Exit status: 0 stored; 3 the object exists (--create-only) or has changed
 (--if-match) and nothing was written; 1 any other failure, including a body
-that did not match --md5.
+that did not match --md5 or --sha256.
 
 <file> is streamed from disk. Without <file> the body is read from stdin and
 spooled to a temp file so it can be measured, hashed and retried; memory use
@@ -521,6 +526,21 @@ def get_input_fd(path: PathLike | None) -> BinaryIO:
         return open(path, "rb")
 
 
+def _digest_arg(args, flag: str, size: int, tool: str) -> bytes | None:
+    """A digest given on the command line as hex, quotes optional; None if absent.
+    Anything but exactly ``size`` bytes of hex is a usage error."""
+    if not args.get(flag):
+        return None
+    try:
+        digest = bytes.fromhex(_etag_arg(args[flag]) or "")
+    except ValueError:
+        digest = b""
+    if len(digest) != size:
+        print(f"{flag} must be {size * 2} hex digits, as {tool} prints: {args[flag]!r}", file=sys.stderr)
+        sys.exit(EXIT_USAGE)
+    return digest
+
+
 def put_main(argv=None) -> None:
     args = docopt(PUT_USAGE, argv)
     (access_id, secret_key) = load_creds(args.get("--creds"))
@@ -535,16 +555,8 @@ def put_main(argv=None) -> None:
             raise ValueError("--guess-content-type cannot be combined with --content-type")
         content_type = guess_content_type(key, b"")
 
-    md5_hint = None
-    if args.get("--md5"):
-        md5_hex = _etag_arg(args["--md5"]) or ""
-        try:
-            md5_hint = bytes.fromhex(md5_hex)
-        except ValueError:
-            md5_hint = b""
-        if len(md5_hint) != 16:
-            print(f"--md5 must be 32 hex digits, as md5 -q prints: {args['--md5']!r}", file=sys.stderr)
-            sys.exit(EXIT_USAGE)
+    md5_hint = _digest_arg(args, "--md5", 16, "md5 -q")
+    sha256_hint = _digest_arg(args, "--sha256", 32, "shasum -a 256")
 
     # A file is streamed from disk; stdin is handed to the library, which
     # spools it to a temp file so it can be measured, hashed and retried.
@@ -563,9 +575,11 @@ def put_main(argv=None) -> None:
                 charset=args.get("--charset"),
                 content_type=content_type,
                 md5_hint=md5_hint,
+                sha256_hint=sha256_hint,
             )
-        except BadDigest:
-            print("Not stored: the body did not match --md5", file=sys.stderr)
+        except BodyMismatch as e:
+            flag = "--md5" if isinstance(e, BadDigest) else "--sha256"
+            print(f"Not stored: the body did not match {flag}", file=sys.stderr)
             sys.exit(EXIT_FAILURE)
         except S3Error as e:
             print(str(e).splitlines()[0], file=sys.stderr)

@@ -208,3 +208,33 @@ def test_s3put_bad_digest_from_s3_exits_1_with_a_plain_message(creds, tmp_path, 
     assert info.value.code == s3lib.ui.EXIT_FAILURE
     out, err = capsys.readouterr()
     assert out == "" and err == "Not stored: the body did not match --md5\n"
+
+
+def test_s3put_sha256_reaches_the_request_as_the_raw_digest(creds, tmp_path):
+    from hashlib import sha256
+
+    path = _file(tmp_path, RAW)
+    digest = sha256(RAW).digest()
+    cap = _Capture()
+    with _patched(cap):
+        s3lib.ui.put_main(["--sha256", digest.hex(), "bucket", "key", path])
+    assert cap.kw["sha256_hint"] == digest
+    assert cap.headers["x-amz-checksum-sha256"]  # built above the patched layer, so visible here
+
+
+@pytest.mark.parametrize("bad", ["abc", "00" * 16, "zz" * 32])
+def test_s3put_sha256_that_is_not_64_hex_digits_is_a_usage_error(creds, tmp_path, capsys, bad):
+    path = _file(tmp_path, RAW)
+    with _patched(_Capture()), pytest.raises(SystemExit) as info:
+        s3lib.ui.put_main(["--sha256", bad, "bucket", "key", path])
+    assert info.value.code == s3lib.ui.EXIT_USAGE
+    assert "64 hex digits" in capsys.readouterr().err
+
+
+def test_s3put_sha256_mismatch_from_s3_names_the_flag(creds, tmp_path, capsys):
+    path = _file(tmp_path, RAW)
+    body = b"<Error><Code>XAmzContentSHA256Mismatch</Code><Message>no</Message></Error>"
+    with _patched(_Capture(status=400, body=body)), pytest.raises(SystemExit) as info:
+        s3lib.ui.put_main(["--sha256", "00" * 32, "bucket", "key", path])
+    assert info.value.code == s3lib.ui.EXIT_FAILURE
+    assert capsys.readouterr().err == "Not stored: the body did not match --sha256\n"
