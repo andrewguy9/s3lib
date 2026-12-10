@@ -194,16 +194,22 @@ Exit status: 0 stored, 3 a condition stopped the upload, 1 any other failure.
 
 ### s3head - Get object metadata
 
-Get metadata for objects:
+Describe objects in named fields: key, etag, size, content-type, last-modified, version-id, storage-class, checksum and any user metadata:
 
 ```bash
 s3head mybucket file1.txt file2.txt
 ```
 
-Get metadata in JSON format:
+Just the ETag, for scripts:
 
 ```bash
-s3head mybucket file.txt --json
+etag=$(s3head --etag mybucket file.txt)
+```
+
+One JSON object per line, with the same fields plus the raw response headers under `headers`:
+
+```bash
+s3head --json mybucket file.txt
 ```
 
 Options:
@@ -211,7 +217,12 @@ Options:
 - `--host HOST` - Custom S3 endpoint hostname
 - `--port PORT` - Custom port
 - `--creds FILE` - Path to credentials file
-- `--json` - Output in JSON format
+- `--etag` - Print only the ETag, unquoted
+- `--json` - One JSON object per line
+- `--raw` - Print the raw response headers instead
+- `--http` - Use HTTP instead of HTTPS
+
+Exit status: 0 all described, 1 if any object was missing or failed; the others are still printed.
 
 ### s3cp - Copy objects
 

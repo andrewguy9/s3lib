@@ -191,8 +191,10 @@ def test_s3head(capsys, testbucket, testkey, testvalue):
     captured = capsys.readouterr()
     etag = md5(testvalue).hexdigest()
     length = len(testvalue)
-    assert "content-length: " + str(length) in captured.out.lower()
-    assert ("etag: " + '"' + etag + '"') in captured.out.lower()
+    fields = dict(line.split(":", 1) for line in captured.out.splitlines())
+    assert fields["key"].strip() == testkey
+    assert fields["etag"].strip() == etag  # unquoted
+    assert fields["size"].strip() == str(length)
     assert captured.err == ""
 
 

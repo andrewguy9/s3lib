@@ -284,25 +284,101 @@ Options:
     --host=<host>       Name of host.
     --port=<port>       Port to connect to.
     --creds=<creds>     Name of file to find aws access id and secret key.
-    --json              Print in json format.
+    --etag              Print only each object's ETag, unquoted, one per line.
+    --json              Print one JSON object per line.
+    --raw               Print the raw response headers instead.
     --http              Use HTTP instead of HTTPS (useful in VPCs).
+
+By default each object is described in named fields: key, etag, size,
+content-type, last-modified, version-id, storage-class, checksum and any
+user metadata (x-amz-meta-*), with a blank line between objects. --json gives
+the same fields plus "headers", the raw response headers.
+
+Exit status: 0 all objects described; 1 if any was missing or failed, after
+the rest have been printed.
 """
+
+
+def _describe_object(bucket: str, key: str, headers: list[tuple[str, str]]) -> dict:
+    """Lift an object's HEAD headers into named fields."""
+    h = {name.lower(): value for name, value in headers}
+    checksum = None
+    for name, value in h.items():
+        if name.startswith("x-amz-checksum-") and name != "x-amz-checksum-type":
+            checksum = {
+                "algorithm": name[len("x-amz-checksum-"):].upper(),
+                "value": value,
+                "type": h.get("x-amz-checksum-type", "FULL_OBJECT"),
+            }
+            break
+    size = h.get("content-length")
+    return {
+        "bucket": bucket,
+        "key": key,
+        "etag": h.get("etag", "").strip('"'),
+        "size": int(size) if size is not None and size.isdigit() else None,
+        "content_type": h.get("content-type"),
+        "last_modified": h.get("last-modified"),
+        "version_id": h.get("x-amz-version-id"),
+        "storage_class": h.get("x-amz-storage-class", "STANDARD"),
+        "checksum": checksum,
+        "metadata": {
+            name[len("x-amz-meta-"):]: value
+            for name, value in h.items()
+            if name.startswith("x-amz-meta-")
+        },
+    }
+
+
+def _print_description(d: dict) -> None:
+    checksum = d["checksum"]
+    rows = [
+        ("key", d["key"]),
+        ("etag", d["etag"]),
+        ("size", d["size"]),
+        ("content-type", d["content_type"]),
+        ("last-modified", d["last_modified"]),
+        ("version-id", d["version_id"]),
+        ("storage-class", d["storage_class"]),
+        ("checksum", f"{checksum['algorithm']} {checksum['value']} ({checksum['type']})" if checksum else None),
+    ]
+    for name, value in rows:
+        if value is not None:
+            print(f"{name + ':':<15}{value}")
+    for name, value in sorted(d["metadata"].items()):
+        print(f"{'meta ' + name + ':':<15}{value}")
 
 
 def head_main(argv=None) -> None:
     args = docopt(HEAD_USAGE, argv)
     (access_id, secret_key) = load_creds(args.get("--creds"))
     use_ssl = not args.get("--http")
+    bucket: str = args["<bucket>"]
+    failed = False
     with Connection(
         access_id, secret_key, args.get("--host"), args.get("--port"), use_ssl=use_ssl
     ) as s3:
-        for obj in args.get("<object>", []):
-            headers = s3.head_object(args.get("<bucket>"), obj)
-            if args.get("--json"):
-                print(dumps({"object": obj, "headers": dict(headers)}))
+        for i, key in enumerate(args["<object>"]):
+            try:
+                headers = s3.head_object(bucket, key)
+            except S3Error as e:
+                print(f"{key}: {str(e).splitlines()[0]}", file=sys.stderr)
+                failed = True
+                continue
+            d = _describe_object(bucket, key, headers)
+            if args.get("--etag"):
+                print(d["etag"])
+            elif args.get("--json"):
+                print(dumps(dict(d, headers=dict(headers))))
+            elif args.get("--raw"):
+                for name, value in headers:
+                    print(f"{name}: {value}")
             else:
-                for header, value in headers:
-                    print(f"{header}: {value}")
+                if i:
+                    print()
+                _print_description(d)
+    if failed:
+        sys.exit(EXIT_FAILURE)
 
 
 PUT_USAGE = """
