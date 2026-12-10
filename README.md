@@ -226,16 +226,24 @@ Exit status: 0 all described, 1 if any object was missing or failed; the others 
 
 ### s3cp - Copy objects
 
-Copy object within or between buckets:
+Copy an object within or between buckets. The copy keeps the source's metadata, and its ETag is printed:
 
 ```bash
-s3cp source-bucket source-key dest-bucket dest-key
+etag=$(s3cp source-bucket source-key dest-bucket dest-key)
 ```
 
-Copy with custom metadata:
+Give the copy a different Content-Type. The copy's metadata is then exactly that, nothing else is carried over:
 
 ```bash
-s3cp mybucket old.txt mybucket new.txt --header "Content-Type:application/json"
+s3cp --content-type text/csv --charset utf-8 mybucket old.txt mybucket new.csv
+```
+
+Conditions, on either end. Exit 3 and nothing written if one does not hold:
+
+```bash
+s3cp --src-if-match "$etag" mybucket src mybucket dst   # copy exactly the version you saw
+s3cp --create-only mybucket src mybucket dst           # only if dst does not exist
+s3cp --if-match "$dst_etag" mybucket src mybucket dst  # replace dst only if unchanged
 ```
 
 Options:
@@ -243,7 +251,13 @@ Options:
 - `--host HOST` - Custom S3 endpoint hostname
 - `--port PORT` - Custom port
 - `--creds FILE` - Path to credentials file
-- `--header KEY:VALUE` - Set metadata headers (repeatable)
+- `--content-type TYPE` / `--charset CHARSET` - Replace the copy's metadata with this Content-Type
+- `--src-if-match ETAG` / `--src-if-none-match ETAG` - Conditions on the source
+- `--create-only` / `--if-match ETAG` - Conditions on the destination
+- `--json` - Structured output: the buckets and keys, `etag`, `version_id`, `checksum`, `content_type`
+- `--http` - Use HTTP instead of HTTPS
+
+Exit status: 0 copied, 3 a condition stopped the copy, 1 any other failure.
 
 ### s3rm - Delete objects
 

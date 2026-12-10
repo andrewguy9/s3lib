@@ -20,6 +20,7 @@ from . import (
     PreconditionFailed,
     S3Error,
     TruncatedBody,
+    _content_type_with_charset,
     guess_content_type,
     sign,
 )
@@ -234,16 +235,31 @@ CP_USAGE = """
 s3cp -- Program copies an object from one location to another.
 
 Usage:
-    s3cp [options] <src_bucket> <src_object> <dst_bucket> <dst_object> [--header=<header>]...
-
-Without --header the copy keeps the source's metadata (Content-Type and the
-like). With any --header, the given headers replace that metadata entirely.
+    s3cp [options] <src_bucket> <src_object> <dst_bucket> <dst_object>
 
 Options:
-    --host=<host>       Name of host.
-    --port=<port>       Port to connect to.
-    --creds=<creds>     Name of file to find aws access id and secret key.
-    --http              Use HTTP instead of HTTPS (useful in VPCs).
+    --host=<host>               Name of host.
+    --port=<port>               Port to connect to.
+    --creds=<creds>             Name of file to find aws access id and secret key.
+    --content-type=<type>       Store this Content-Type on the copy instead of the source's.
+    --charset=<charset>         Record this text encoding on the copy.
+    --src-if-match=<etag>       Copy only if the source's ETag still matches.
+    --src-if-none-match=<etag>  Copy only if the source has changed since this ETag.
+    --create-only               Copy only if the destination does not exist.
+    --if-match=<etag>           Replace the destination only if its ETag still matches.
+    --json                      Print the result as one JSON object instead of the ETag.
+    --http                      Use HTTP instead of HTTPS (useful in VPCs).
+
+The copy keeps the source's metadata (Content-Type, charset, user metadata)
+unless --content-type or --charset is given, in which case the copy's metadata
+is exactly that Content-Type and nothing else is carried over.
+
+On success the copy's ETag is printed on stdout, unquoted. With --json the
+line is an object with src_bucket, src_key, dst_bucket, dst_key, etag,
+version_id, checksum and content_type.
+
+Exit status: 0 copied; 3 a condition stopped the copy and nothing was
+written; 1 any other failure.
 """
 
 
@@ -251,30 +267,50 @@ def cp_main(argv=None) -> None:
     args = docopt(CP_USAGE, argv)
     (access_id, secret_key) = load_creds(args.get("--creds"))
     use_ssl = not args.get("--http")
+    src_bucket, src_key = args["<src_bucket>"], args["<src_object>"]
+    dst_bucket, dst_key = args["<dst_bucket>"], args["<dst_object>"]
+    content_type = args.get("--content-type")
+    charset = args.get("--charset")
+
     with Connection(
         access_id, secret_key, args.get("--host"), args.get("--port"), use_ssl=use_ssl
     ) as s3:
-        # No --header: copy the source's metadata along. Any --header: the
-        # given headers replace the metadata entirely.
-        req_headers: dict[str, str] | None = None
-        for header in args.get("--header", []):
-            try:
-                (key, value) = header.split(":", 1)
-            except ValueError:
-                raise ValueError(f"Header '{header}' is not of form key:value")
-            if req_headers is None:
-                req_headers = {}
-            req_headers[key] = value
-        (status, headers) = s3.copy_object(
-            args.get("<src_bucket>"),
-            args.get("<src_object>"),
-            args.get("<dst_bucket>"),
-            args.get("<dst_object>"),
-            req_headers,
-        )
-        print("HTTP Code: ", status)
-        for header, value in headers:
-            print(f"{header}: {value}")
+        try:
+            result = s3.copy_object2(
+                src_bucket,
+                src_key,
+                dst_bucket,
+                dst_key,
+                content_type=content_type,
+                charset=charset,
+                src_if_match=_etag_arg(args.get("--src-if-match")),
+                src_if_none_match=_etag_arg(args.get("--src-if-none-match")),
+                if_none_match=bool(args.get("--create-only")),
+                if_match=_etag_arg(args.get("--if-match")),
+            )
+        except S3Error as e:
+            print(str(e).splitlines()[0], file=sys.stderr)
+            sys.exit(EXIT_FAILURE)
+
+    if result is None:
+        print("Not copied: a condition did not hold", file=sys.stderr)
+        sys.exit(EXIT_CONDITION)
+    if args.get("--json"):
+        stored_type = None
+        if content_type is not None or charset is not None:
+            stored_type = _content_type_with_charset(content_type, charset)
+        print(dumps({
+            "src_bucket": src_bucket,
+            "src_key": src_key,
+            "dst_bucket": dst_bucket,
+            "dst_key": dst_key,
+            "etag": result["etag"],
+            "version_id": result["version_id"],
+            "checksum": result["checksum"],
+            "content_type": stored_type,  # None: the source's was kept
+        }))
+    else:
+        print(result["etag"])
 
 
 HEAD_USAGE = """

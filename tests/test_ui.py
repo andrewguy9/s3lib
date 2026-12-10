@@ -180,7 +180,7 @@ def test_s3cp(capsys, testbucket, testkey, testkey2):
     captured = capsys.readouterr()
     s3lib.ui.cp_main([testbucket, testkey, testbucket, testkey2])
     captured = capsys.readouterr()
-    assert "HTTP Code:  200" in captured.out
+    assert len(captured.out.strip()) == 32  # the copy's ETag, an unquoted MD5
     assert captured.err == ""
 
 
