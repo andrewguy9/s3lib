@@ -247,31 +247,37 @@ Options:
 
 ### s3rm - Delete objects
 
-Delete objects:
+Delete objects. Deletes are idempotent: a key that does not exist is reported like one that did:
 
 ```bash
 s3rm mybucket file1.txt file2.txt
 ```
 
-Delete with verbose output:
+Delete only the version you saw. Exit 3 if it has changed or is already gone:
 
 ```bash
-s3rm mybucket file.txt --verbose
+s3rm --if-match "$etag" mybucket file.txt
 ```
 
-Batch delete with custom batch size:
+Show each key as it is deleted, and choose the batch size for large lists:
 
 ```bash
-s3rm mybucket file*.txt --batch 100
+s3rm --verbose --batch 100 mybucket file*.txt
 ```
+
+A key S3 refuses is reported on stderr with S3's reason, the rest are still deleted, and the exit status is 1.
 
 Options:
 
 - `--host HOST` - Custom S3 endpoint hostname
 - `--port PORT` - Custom port
 - `--creds FILE` - Path to credentials file
-- `-v, --verbose` - Show files as they are deleted
+- `--if-match ETAG` - Conditional delete of exactly one object; quotes on the ETag are optional
+- `-v, --verbose` - Print each key as it is deleted
 - `--batch SIZE` - Batch size for delete operations (default: 500)
+- `--http` - Use HTTP instead of HTTPS
+
+Exit status: 0 everything deleted, 3 the `--if-match` condition stopped the delete, 1 any other failure.
 
 ### s3sign - Sign S3 forms
 

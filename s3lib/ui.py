@@ -16,6 +16,8 @@ from . import (
     LIST_BUCKET_KEY,
     ChecksumMismatch,
     Connection,
+    NotFound,
+    PreconditionFailed,
     S3Error,
     TruncatedBody,
     guess_content_type,
@@ -120,6 +122,7 @@ def ls_main(argv=None) -> None:
 # the caller asked for stopped the transfer, so scripts can tell a lost race
 # from an error without parsing stderr.
 EXIT_FAILURE = 1
+EXIT_USAGE = 2
 EXIT_CONDITION = 3
 
 GET_USAGE = """
@@ -486,9 +489,19 @@ Options:
     --host=<host>       Name of host.
     --port=<port>       Port to connect to.
     --creds=<creds>     Name of file to find aws access id and secret key.
-    -v, --verbose       Be verbose when deleting files, showing them as they are removed.
+    --if-match=<etag>   Only delete if the object's ETag still matches. Takes
+                        exactly one <object>.
+    -v, --verbose       Print each key as it is deleted.
     --batch=<batch>     Batch size for s3 queries [default: 500].
     --http              Use HTTP instead of HTTPS (useful in VPCs).
+
+Without --if-match, deletes are idempotent: a key that does not exist is
+reported like one that did. A key S3 refuses is reported on stderr with S3's
+reason and the rest are still deleted.
+
+Exit status: 0 everything deleted; 3 the --if-match condition stopped the
+delete because the object has changed or no longer exists; 1 any other
+failure, after the remaining keys have been tried.
 """
 
 
@@ -496,18 +509,50 @@ def rm_main(argv=None) -> None:
     args = docopt(RM_USAGE, argv)
     (access_id, secret_key) = load_creds(args.get("--creds"))
     use_ssl = not args.get("--http")
+    bucket: str = args["<bucket>"]
+    keys: list[str] = args["<object>"]
+    verbose = bool(args.get("--verbose"))
+    if_match = _etag_arg(args.get("--if-match"))
+    if if_match and len(keys) != 1:
+        print("--if-match takes exactly one <object>", file=sys.stderr)
+        sys.exit(EXIT_USAGE)
+
     with Connection(
         access_id, secret_key, args.get("--host"), args.get("--port"), use_ssl=use_ssl
     ) as s3:
-        batch_size_str = args.get("--batch")
-        assert batch_size_str is not None  # docopt provides default string.
-        for key, result in s3.delete_objects(
-            args.get("<bucket>"),
-            args.get("<object>"),
-            int(batch_size_str),
-            not args.get("--verbose"),
-        ):
-            print(key, result)
+        if if_match:
+            # One key, one ETag: the single delete gives the full answer,
+            # including "gone", which a bulk delete would report as deleted.
+            try:
+                s3.delete_object(bucket, keys[0], if_match=if_match)
+            except PreconditionFailed:
+                print(f"Not deleted: {keys[0]} has changed", file=sys.stderr)
+                sys.exit(EXIT_CONDITION)
+            except NotFound:
+                print(f"Not deleted: {keys[0]} no longer exists", file=sys.stderr)
+                sys.exit(EXIT_CONDITION)
+            except S3Error as e:
+                print(f"{keys[0]}: {str(e).splitlines()[0]}", file=sys.stderr)
+                sys.exit(EXIT_FAILURE)
+            if verbose:
+                print(keys[0])
+            return
+
+        failed = False
+        try:
+            for outcome in s3.delete_objects2(
+                bucket, keys, batch_size=int(args["--batch"]), quiet=not verbose
+            ):
+                if outcome.deleted:
+                    print(outcome.key)  # only arrives with --verbose
+                else:
+                    failed = True
+                    print(f"{outcome.key}: {outcome.code}: {outcome.message}", file=sys.stderr)
+        except S3Error as e:
+            print(str(e).splitlines()[0], file=sys.stderr)
+            sys.exit(EXIT_FAILURE)
+    if failed:
+        sys.exit(EXIT_FAILURE)
 
 
 SIGN_USAGE = """
