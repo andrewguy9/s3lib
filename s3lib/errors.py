@@ -118,6 +118,10 @@ class AccessDenied(S3Error):
     """HTTP 403: the credentials may not do this."""
 
 
+class BadDigest(S3Error):
+    """HTTP 400: the body did not match the Content-MD5 sent; nothing was stored."""
+
+
 class PreconditionFailed(S3Error):
     """A conditional request did not hold (HTTP 412 Precondition Failed).
 
@@ -167,6 +171,7 @@ _BY_CODE: dict[str, type[S3Error]] = {
     "NoSuchKey": NoSuchKey,
     "NoSuchBucket": NoSuchBucket,
     "AccessDenied": AccessDenied,
+    "BadDigest": BadDigest,
     "PreconditionFailed": PreconditionFailed,
 }
 _BY_STATUS: dict[int, type[S3Error]] = {

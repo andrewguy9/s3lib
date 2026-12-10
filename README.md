@@ -595,6 +595,14 @@ s3.get_object3("mybucket", "report.csv", into=bytes).metadata   # {"owner": "and
 
 Names and values must be ASCII; anything else is refused up front rather than failing at S3 as a signature mismatch.
 
+A stream is uploaded in one pass, so the library cannot hash it and S3 cannot check it. If you already know the body's MD5, as a content-addressed store does, pass it and S3 verifies the bytes it received, refusing a mismatch with `BadDigest` instead of storing it:
+
+```python
+with open(path, "rb") as f:
+    r = s3.put_object2("blobs", digest.hex(), f, md5_hint=digest, if_none_match=True)
+# r is None if the blob was already there; otherwise r["etag"] == digest.hex() for a single-part upload
+```
+
 #### put_object (low-level)
 
 `put_object` returns a raw `(status, headers)` tuple. Conditional failures raise `PreconditionFailed`.
@@ -691,6 +699,7 @@ A failed S3 request raises `s3lib.S3Error`, which carries `status`, `reason`, S3
 | `NoSuchBucket` | the bucket does not exist (404) |
 | `NotFound` | base of the two above; a HEAD 404 raises this, since HEAD responses have no body to say which |
 | `AccessDenied` | the credentials may not do this (403) |
+| `BadDigest` | the body did not match the `md5_hint` sent as Content-MD5 (400); nothing was stored |
 | `PreconditionFailed` | a conditional put, copy or delete did not hold (412); `.condition` names the header S3 says failed |
 | `S3Error` | anything else; check `.code` |
 

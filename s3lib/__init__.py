@@ -44,6 +44,7 @@ from .errors import (  # noqa: F401  re-exported
     NoSuchKey,
     NoSuchBucket,
     AccessDenied,
+    BadDigest,
     PreconditionFailed,
     precondition_failed_from_response,
     request_ids,
@@ -77,6 +78,7 @@ __all__ = [
     "NoSuchKey",
     "NoSuchBucket",
     "AccessDenied",
+    "BadDigest",
     "PreconditionFailed",
     "ChecksumMismatch",
     "TruncatedBody",
@@ -1104,6 +1106,7 @@ class Connection:
         if_none_match: bool = False,
         if_match: str | None = None,
         charset: str | None = None,
+        md5_hint: bytes | None = None,
     ) -> tuple[int, list[tuple[str, str]]]:
         """
         Push object from local to bucket with optional integrity and conditional checks.
@@ -1118,6 +1121,13 @@ class Connection:
             sha256_hint: Pre-calculated SHA256 digest as bytes (32 bytes) to skip recalculation.
                          Used for signature authentication and reused for integrity if
                          checksum_algorithm='SHA256'.
+            md5_hint: The body's MD5 digest as 16 bytes, sent as Content-MD5 so S3
+                      checks the body it received and rejects a mismatch with
+                      BadDigest instead of storing it. The one way to get an
+                      end-to-end integrity check on a stream, whose bytes the
+                      library cannot hash without reading them twice; content-
+                      addressed stores already hold this digest. Computed for
+                      bytes when not given.
             checksum_algorithm: Algorithm for integrity check: 'SHA256', 'SHA1', 'MD5', or None.
                                Default is 'SHA256' for str/bytes data. Set to None to disable.
             if_none_match: If True, upload only succeeds if object doesn't exist (create-only).
@@ -1165,6 +1175,7 @@ class Connection:
             if_none_match=if_none_match,
             if_match=if_match,
             extra_headers=headers,
+            md5_hint=md5_hint,
             charset=charset,
         )
 
@@ -1181,6 +1192,7 @@ class Connection:
         *,
         content_type: str | ContentTyper | None = None,
         metadata: dict[str, str] | None = None,
+        md5_hint: bytes | None = None,
         size: int | None = None,
         retries: int | None = None,
     ) -> "PutResult | None":
@@ -1197,6 +1209,12 @@ class Connection:
             data: Data to upload: bytes, a binary stream, a pathlib.Path (opened
                 and closed for you), or text (str or text-mode file; see charset)
             sha256_hint: Pre-calculated SHA256 digest as bytes to skip recalculation
+            md5_hint: The body's MD5 digest as 16 bytes, sent as Content-MD5 so
+                S3 verifies the body it received and raises BadDigest on a
+                mismatch instead of storing it. This is the only end-to-end
+                integrity check available for a stream, since the library
+                does not read a stream twice to hash it. For a single-part
+                upload the stored ETag equals this digest in hex.
             checksum_algorithm: 'SHA256', 'SHA1', 'MD5', or None. Defaults to 'SHA256'
                                 for str/bytes data.
             if_none_match: If True, only upload if object does not already exist
@@ -1268,6 +1286,7 @@ class Connection:
                 charset=charset,
                 content_type=content_type,
                 extra_headers=_metadata_headers(metadata) if metadata else None,
+                md5_hint=md5_hint,
                 size=size,
                 retries=retries,
             )
@@ -1914,6 +1933,10 @@ class Connection:
 
         # Optionally add Content-MD5 header
         if md5_hint is not None:
+            if not isinstance(md5_hint, bytes) or len(md5_hint) != 16:
+                raise ValueError(
+                    "md5_hint must be the 16-byte MD5 digest, as hashlib.md5(...).digest() gives it"
+                )
             # Use provided pre-calculated MD5 digest (bytes)
             # Convert to base64 for Content-MD5 header
             content_md5 = b2a_base64(md5_hint).strip().decode("ascii")
