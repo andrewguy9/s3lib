@@ -201,6 +201,41 @@ def test_partial_read_multiple_recovery():
         conn.delete_object(bucket, "test_partial_multi")
 
 
+def test_stream_early_exit_then_next_request_works():
+    """Leaving a get_object2 stream early must not poison the next request.
+
+    The unread body stays on the socket; the Connection has to reconnect
+    rather than read those bytes as the next response's status line.
+    """
+    try:
+        from s3lib.ui import load_creds
+
+        (access_id, secret_key) = load_creds(None)
+    except Exception:
+        pytest.skip("No AWS credentials available")
+
+    bucket = "s3libtestbucket"
+    key = "test_stream_early_exit"
+
+    with s3lib.Connection(access_id, secret_key) as conn:
+        try:
+            conn.put_object2(bucket, key, b"x" * 100000)
+            connects_before = conn.stats()["connects"]
+
+            stream, _ = conn.get_object2(bucket, key)
+            with stream:
+                assert len(stream.read(100)) == 100
+            # Abandoned 99900 bytes. The next request must still get a clean response.
+
+            assert conn.is_ready()
+            data, headers = conn.get_object2(bucket, key)
+            with data:
+                assert len(data.read()) == 100000
+            assert conn.stats()["connects"] == connects_before + 1
+        finally:
+            conn.delete_object(bucket, key)
+
+
 def test_no_read_detected():
     """Test that not reading response at all is detected."""
     try:

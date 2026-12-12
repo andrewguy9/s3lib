@@ -2,6 +2,8 @@ import logging
 from http.client import HTTPResponse
 from typing import Iterable, Optional, TypeVar
 
+from .errors import s3_error_from_response
+
 # Configure module-level logger
 logger = logging.getLogger(__name__)
 
@@ -89,8 +91,8 @@ def get_string_to_sign(method: str,
 
 
 def raise_http_resp_error(resp: HTTPResponse) -> None:
+    """Read a failed response's body and raise the matching S3Error."""
     body = resp.read()
-    message = "S3 request failed with:\n%s %s\n%s\n%s" % (resp.status, resp.reason, resp.msg, body.decode('utf-8'))
 
     # Log error details if debug mode is enabled
     logger.debug("S3 HTTP Error %s %s", resp.status, resp.reason)
@@ -98,5 +100,4 @@ def raise_http_resp_error(resp: HTTPResponse) -> None:
     if body:
         logger.debug("Response body: %s", body.decode('utf-8', errors='replace'))
 
-    # TODO we should stop using ValueError to represent an s3 failure. We need a custom exception class for S3 errors.
-    raise ValueError(message)
+    raise s3_error_from_response(resp, body)

@@ -1,7 +1,7 @@
+import os
 import sys
 from base64 import b64encode
-from binascii import b2a_base64
-from http.client import HTTPResponse
+from contextlib import nullcontext
 from json import dumps
 from os import PathLike, environ
 from os.path import expanduser
@@ -12,10 +12,20 @@ from docopt import docopt
 from safeoutput import open as safeopen
 
 from . import (
+    LIST_BUCKET_ALL_ATTRIBUTES,
     LIST_BUCKET_ATTRIBUTES,
     LIST_BUCKET_CHECKSUM_ATTRIBUTES,
     LIST_BUCKET_KEY,
+    BadDigest,
+    BodyMismatch,
+    ChecksumMismatch,
     Connection,
+    NotFound,
+    PreconditionFailed,
+    S3Error,
+    TruncatedBody,
+    _content_type_with_charset,
+    guess_content_type,
     sign,
 )
 
@@ -52,16 +62,6 @@ def load_creds(path: PathLike | None) -> tuple[str, bytes]:
     return load_creds_from_file(home_cred_path)
 
 
-_BUFFSIZE = 65536
-
-
-def copy(src: BinaryIO, dst: BinaryIO):
-    buf = src.read(_BUFFSIZE)
-    while len(buf) > 0:
-        dst.write(buf)
-        buf = src.read(_BUFFSIZE)
-
-
 LIST_BUCKET_ATTRIBUTES_STR = ",".join(LIST_BUCKET_ATTRIBUTES)
 LIST_BUCKET_CHECKSUM_ATTRIBUTES_STR = ",".join(LIST_BUCKET_CHECKSUM_ATTRIBUTES)
 
@@ -79,7 +79,13 @@ Options:
     --mark=<mark>       Starting point for enumeration.
     --prefix=<prefix>   Prefix to match on.
     --batch=<batch>     Batch size for s3 queries [default: 1000].
+    --json              One JSON object per line with every field S3 returned.
     --http              Use HTTP instead of HTTPS (useful in VPCs).
+
+Without --fields each line is the key. With --fields the chosen fields are
+tab-separated, in the order given; ETag is printed without its quotes, like
+every other command. Keys may contain tabs and newlines, which the
+tab-separated form cannot represent; use --json when that matters.
 
 Available fields:
     Standard: {LIST_BUCKET_ATTRIBUTES_STR}
@@ -87,40 +93,91 @@ Available fields:
 
     Note: List only returns ChecksumAlgorithm and ChecksumType.
           Use s3head to get actual checksum values (SHA256, CRC64NVME, etc).
+
+Exit status: 0; 1 on an S3 error or when the reader closed the pipe early
+(s3ls bucket | head); 2 for an unknown field.
 """
+
+# Exit statuses shared by the commands. 1 is any failure; 3 says a condition
+# the caller asked for stopped the transfer, so scripts can tell a lost race
+# from an error without parsing stderr.
+EXIT_FAILURE = 1
+EXIT_USAGE = 2
+EXIT_CONDITION = 3
+
+
+def _ls_record(obj: dict[str, str | None]) -> dict:
+    """A listed object's fields as a script wants them: ETag unquoted, Size an int."""
+    record: dict = dict(obj)
+    if record.get("ETag"):
+        record["ETag"] = record["ETag"].strip('"')
+    size = record.get("Size")
+    if isinstance(size, str) and size.isdigit():
+        record["Size"] = int(size)
+    return record
+
+
+def _exit_on_broken_pipe() -> None:
+    """The reader went away (s3ls bucket | head). Leave quietly: point stdout at
+    /dev/null so the interpreter's final flush does not complain, and exit 1."""
+    try:
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(devnull, sys.stdout.fileno())
+    except (OSError, ValueError, AttributeError):
+        pass
+    sys.exit(EXIT_FAILURE)
 
 
 def ls_main(argv=None) -> None:
     args = docopt(LS_USAGE, argv)
     (access_id, secret_key) = load_creds(args.get("--creds"))
     use_ssl = not args.get("--http")
-    with (
-        Connection(
-            access_id,
-            secret_key,
-            args.get("--host"),
-            args.get("--port"),
-            use_ssl=use_ssl,
-        ) as s3,
-        safeopen(args.get("--output")) as outfile,
-    ):
-        bucket = args.get("<bucket>")
-        if bucket:
-            objs = s3.list_bucket2(
-                bucket,
-                start=args.get("--mark"),
-                prefix=args.get("--prefix"),
-                batch_size=args.get("--batch"),
-            )
-            fields = args.get("<field>") or [LIST_BUCKET_KEY]
-            for obj in objs:
-                #  Use empty string for missing fields (e.g., checksums not present)
-                selected = [obj.get(field) or "" for field in fields]
-                print("\t".join(selected), file=outfile)
-        else:
-            buckets = s3.list_buckets()
-            for bucket in buckets:
-                print(bucket, file=outfile)
+    fields: list[str] = args.get("<field>") or [LIST_BUCKET_KEY]
+    unknown = [f for f in fields if f not in LIST_BUCKET_ALL_ATTRIBUTES]
+    if unknown:
+        print(
+            f"Unknown field(s): {', '.join(unknown)}. "
+            f"Available: {', '.join(LIST_BUCKET_ALL_ATTRIBUTES)}",
+            file=sys.stderr,
+        )
+        sys.exit(EXIT_USAGE)
+
+    try:
+        with (
+            Connection(
+                access_id,
+                secret_key,
+                args.get("--host"),
+                args.get("--port"),
+                use_ssl=use_ssl,
+            ) as s3,
+            safeopen(args.get("--output")) as outfile,
+        ):
+            bucket = args.get("<bucket>")
+            if bucket:
+                objs = s3.list_bucket2(
+                    bucket,
+                    start=args.get("--mark"),
+                    prefix=args.get("--prefix"),
+                    batch_size=int(args["--batch"]),
+                )
+                for obj in objs:
+                    record = _ls_record(obj)
+                    if args.get("--json"):
+                        print(dumps(record), file=outfile)
+                    else:
+                        # Empty string for a field S3 did not send (e.g. no checksum);
+                        # a Size of 0 is still "0".
+                        cells = ["" if record.get(f) is None else str(record[f]) for f in fields]
+                        print("\t".join(cells), file=outfile)
+            else:
+                for name in s3.list_buckets():
+                    print(name, file=outfile)
+    except S3Error as e:
+        print(str(e).splitlines()[0], file=sys.stderr)
+        sys.exit(EXIT_FAILURE)
+    except BrokenPipeError:
+        _exit_on_broken_pipe()
 
 
 GET_USAGE = """
@@ -134,75 +191,30 @@ Options:
     --port=<port>           Port to connect to.
     --creds=<creds>         Name of file to find aws access id and secret key.
     --no-verify-checksum    Disable checksum verification
-    --if-match=<etag>       Only download if ETag matches (error if changed)
-    --if-none-match=<etag>  Skip download if ETag matches (for caching)
+    --if-match=<etag>       Only download if the object's ETag still matches.
+    --if-none-match=<etag>  Only download if the object's ETag differs (refresh).
+    --etag-file=<path>      Also write the object's ETag, unquoted, to this file.
     --range=<range>         Byte range to fetch, e.g. 0-499, 500-, -999
     --http                  Use HTTP instead of HTTPS (useful in VPCs).
+
+With <file> the body is written there and the object's ETag is printed on
+stdout, unquoted, ready for a later --if-match or --if-none-match. Without
+<file> the body itself goes to stdout; use --etag-file to capture the ETag.
+
+Exit status: 0 downloaded; 3 the condition stopped the download and nothing
+was written, because the object has changed (--if-match) or has not
+(--if-none-match); 1 any other failure.
+
+The body is checked against the checksum S3 holds for the object as it is
+written. On a mismatch or a truncated download <file> is removed and the exit
+status is 1; when writing to stdout, whatever was already written stays.
+Byte ranges carry no checksum and are not checked.
 """
 
 
-def verified_copy(src: HTTPResponse, dst: BinaryIO, verify: bool = True) -> None:
-    """
-    Copy from HTTP response to destination, optionally verifying checksum.
-
-    Args:
-        src: HTTPResponse object (has .getheaders() and .read())
-        dst: File-like object to write to
-        verify: If True, verify x-amz-checksum-sha256/sha1/md5 if present
-
-    Raises:
-        ValueError: If checksum verification fails
-    """
-    # Check for available checksums (prefer SHA256 > SHA1 > MD5)
-    headers = dict(src.getheaders())
-    expected_checksum = None
-    algorithm = None
-
-    if headers.get("x-amz-checksum-sha256"):
-        expected_checksum = headers.get("x-amz-checksum-sha256")
-        algorithm = "SHA256"
-    elif headers.get("x-amz-checksum-sha1"):
-        expected_checksum = headers.get("x-amz-checksum-sha1")
-        algorithm = "SHA1"
-    elif headers.get("x-amz-checksum-md5"):
-        expected_checksum = headers.get("x-amz-checksum-md5")
-        algorithm = "MD5"
-
-    if verify and expected_checksum and algorithm:
-        # Copy while hashing
-        if algorithm == "SHA256":
-            from hashlib import sha256
-
-            hasher = sha256()
-        elif algorithm == "SHA1":
-            from hashlib import sha1
-
-            hasher = sha1()
-        elif algorithm == "MD5":
-            from hashlib import md5
-
-            hasher = md5()
-        else:
-            raise NotImplementedError(f"Unrecognized hasher: {algorithm}")
-
-        buf = src.read(_BUFFSIZE)
-        while len(buf) > 0:
-            hasher.update(buf)
-            dst.write(buf)
-            buf = src.read(_BUFFSIZE)
-
-        # Verify
-        actual_checksum = b2a_base64(hasher.digest()).strip().decode("ascii")
-        if actual_checksum != expected_checksum:
-            raise ValueError(
-                f"Checksum verification failed!\n"
-                f"Algorithm: {algorithm}\n"
-                f"Expected:  {expected_checksum}\n"
-                f"Actual:    {actual_checksum}"
-            )
-    else:
-        # No checksum or verification disabled - just copy
-        copy(src, dst)
+def _etag_arg(value: str | None) -> str | None:
+    """ETags from the command line may or may not carry their quotes."""
+    return (value or "").strip('"') or None
 
 
 def _parse_range(range_str: str) -> tuple[int | None, int | None]:
@@ -230,67 +242,78 @@ def get_main(argv=None) -> None:
     if args.get("--range"):
         byte_range = _parse_range(args["--range"])
 
+    if_match = _etag_arg(args.get("--if-match"))
+    if_none_match = _etag_arg(args.get("--if-none-match"))
+
+    # Where the body goes. A Path is written by the library, which removes
+    # it again if the download fails verification; stdout is written as is.
+    into: Path | BinaryIO = Path(file_path) if file_path is not None else sys.stdout.buffer
+
     with Connection(
         access_id, secret_key, args.get("--host"), args.get("--port"), use_ssl=use_ssl
     ) as s3:
-        # Use structured API for conditional requests
-        # User provides ETags from command line (may or may not have quotes)
-        # Strip quotes if present to ensure consistent format
-        if_match = args.get("--if-match")
-        if if_match:
-            if_match = if_match.strip('"')
-
-        if_none_match = args.get("--if-none-match")
-        if if_none_match:
-            if_none_match = if_none_match.strip('"')
-
-        response = s3.get_object(
-            bucket,
-            key,
-            if_match=if_match,
-            if_none_match=if_none_match,
-            byte_range=byte_range,
-        )
-
-        # Handle conditional response codes
-        if response.status == 304:
-            # Not Modified - object hasn't changed, nothing to download
-            print("304 Not Modified - object unchanged", file=sys.stderr)
-            return
-        elif response.status == 412:
-            # Precondition Failed - ETag didn't match
-            print("412 Precondition Failed - ETag mismatch", file=sys.stderr)
-            sys.exit(1)
-        elif response.status not in (200, 206):
-            # Other error
-            print(f"HTTP {response.status}", file=sys.stderr)
-            sys.exit(1)
-
-        # Download and verify
-        if file_path is None:
-            # Write to stdout - don't close it
-            outfile = cast(
-                BinaryIO,
-                sys.stdout.buffer if hasattr(sys.stdout, "buffer") else sys.stdout,
+        try:
+            body, headers = s3.get_object2(
+                bucket,
+                key,
+                into=into,
+                if_match=if_match,
+                if_none_match=if_none_match,
+                byte_range=byte_range,
+                verify=verify,
             )
-            verified_copy(response, outfile, verify=verify)
+        except (ChecksumMismatch, TruncatedBody) as e:
+            print(f"Download failed: {e}", file=sys.stderr)
+            sys.exit(EXIT_FAILURE)
+        except S3Error as e:
+            print(str(e).splitlines()[0], file=sys.stderr)
+            sys.exit(EXIT_FAILURE)
+
+    if body is None:
+        # The library reports both conditional outcomes as None. A 304 carries
+        # the object's ETag; a 412 is an error response and does not.
+        if "ETag" in headers:
+            print("Not downloaded: object unchanged", file=sys.stderr)
         else:
-            # Write to file
-            with open(file_path, "wb") as outfile:
-                verified_copy(response, outfile, verify=verify)
+            print("Not downloaded: object has changed", file=sys.stderr)
+        sys.exit(EXIT_CONDITION)
+
+    etag = headers.get("ETag", "").strip('"')
+    if args.get("--etag-file"):
+        Path(args["--etag-file"]).write_text(etag + "\n")
+    if file_path is not None:
+        print(etag)
 
 
 CP_USAGE = """
 s3cp -- Program copies an object from one location to another.
 
 Usage:
-    s3cp [options] <src_bucket> <src_object> <dst_bucket> <dst_object> [--header=<header>]...
+    s3cp [options] <src_bucket> <src_object> <dst_bucket> <dst_object>
 
 Options:
-    --host=<host>       Name of host.
-    --port=<port>       Port to connect to.
-    --creds=<creds>     Name of file to find aws access id and secret key.
-    --http              Use HTTP instead of HTTPS (useful in VPCs).
+    --host=<host>               Name of host.
+    --port=<port>               Port to connect to.
+    --creds=<creds>             Name of file to find aws access id and secret key.
+    --content-type=<type>       Store this Content-Type on the copy instead of the source's.
+    --charset=<charset>         Record this text encoding on the copy.
+    --src-if-match=<etag>       Copy only if the source's ETag still matches.
+    --src-if-none-match=<etag>  Copy only if the source has changed since this ETag.
+    --create-only               Copy only if the destination does not exist.
+    --if-match=<etag>           Replace the destination only if its ETag still matches.
+    --json                      Print the result as one JSON object instead of the ETag.
+    --http                      Use HTTP instead of HTTPS (useful in VPCs).
+
+The copy keeps the source's metadata (Content-Type, charset, user metadata)
+unless --content-type or --charset is given, in which case the copy's metadata
+is exactly that Content-Type and nothing else is carried over.
+
+On success the copy's ETag is printed on stdout, unquoted. With --json the
+line is an object with src_bucket, src_key, dst_bucket, dst_key, etag,
+version_id, checksum and content_type.
+
+Exit status: 0 copied; 3 a condition stopped the copy and nothing was
+written; 1 any other failure.
 """
 
 
@@ -298,26 +321,50 @@ def cp_main(argv=None) -> None:
     args = docopt(CP_USAGE, argv)
     (access_id, secret_key) = load_creds(args.get("--creds"))
     use_ssl = not args.get("--http")
+    src_bucket, src_key = args["<src_bucket>"], args["<src_object>"]
+    dst_bucket, dst_key = args["<dst_bucket>"], args["<dst_object>"]
+    content_type = args.get("--content-type")
+    charset = args.get("--charset")
+
     with Connection(
         access_id, secret_key, args.get("--host"), args.get("--port"), use_ssl=use_ssl
     ) as s3:
-        headers = {}
-        for header in args.get("--header", []):
-            try:
-                (key, value) = header.split(":", 1)
-                headers[key] = value
-            except ValueError:
-                raise ValueError(f"Header '{header}' is not of form key:value")
-        (status, headers) = s3.copy_object(
-            args.get("<src_bucket>"),
-            args.get("<src_object>"),
-            args.get("<dst_bucket>"),
-            args.get("<dst_object>"),
-            headers,
-        )
-        print("HTTP Code: ", status)
-        for header, value in headers:
-            print(f"{header}: {value}")
+        try:
+            result = s3.copy_object2(
+                src_bucket,
+                src_key,
+                dst_bucket,
+                dst_key,
+                content_type=content_type,
+                charset=charset,
+                src_if_match=_etag_arg(args.get("--src-if-match")),
+                src_if_none_match=_etag_arg(args.get("--src-if-none-match")),
+                if_none_match=bool(args.get("--create-only")),
+                if_match=_etag_arg(args.get("--if-match")),
+            )
+        except S3Error as e:
+            print(str(e).splitlines()[0], file=sys.stderr)
+            sys.exit(EXIT_FAILURE)
+
+    if result is None:
+        print("Not copied: a condition did not hold", file=sys.stderr)
+        sys.exit(EXIT_CONDITION)
+    if args.get("--json"):
+        stored_type = None
+        if content_type is not None or charset is not None:
+            stored_type = _content_type_with_charset(content_type, charset)
+        print(dumps({
+            "src_bucket": src_bucket,
+            "src_key": src_key,
+            "dst_bucket": dst_bucket,
+            "dst_key": dst_key,
+            "etag": result["etag"],
+            "version_id": result["version_id"],
+            "checksum": result["checksum"],
+            "content_type": stored_type,  # None: the source's was kept
+        }))
+    else:
+        print(result["etag"])
 
 
 HEAD_USAGE = """
@@ -330,41 +377,143 @@ Options:
     --host=<host>       Name of host.
     --port=<port>       Port to connect to.
     --creds=<creds>     Name of file to find aws access id and secret key.
-    --json              Print in json format.
+    --etag              Print only each object's ETag, unquoted, one per line.
+    --json              Print one JSON object per line.
+    --raw               Print the raw response headers instead.
     --http              Use HTTP instead of HTTPS (useful in VPCs).
+
+By default each object is described in named fields: key, etag, size,
+content-type, last-modified, version-id, storage-class, checksum and any
+user metadata (x-amz-meta-*), with a blank line between objects. --json gives
+the same fields plus "headers", the raw response headers.
+
+Exit status: 0 all objects described; 1 if any was missing or failed, after
+the rest have been printed.
 """
+
+
+def _describe_object(bucket: str, key: str, headers: list[tuple[str, str]]) -> dict:
+    """Lift an object's HEAD headers into named fields."""
+    h = {name.lower(): value for name, value in headers}
+    checksum = None
+    for name, value in h.items():
+        if name.startswith("x-amz-checksum-") and name != "x-amz-checksum-type":
+            checksum = {
+                "algorithm": name[len("x-amz-checksum-"):].upper(),
+                "value": value,
+                "type": h.get("x-amz-checksum-type", "FULL_OBJECT"),
+            }
+            break
+    size = h.get("content-length")
+    return {
+        "bucket": bucket,
+        "key": key,
+        "etag": h.get("etag", "").strip('"'),
+        "size": int(size) if size is not None and size.isdigit() else None,
+        "content_type": h.get("content-type"),
+        "last_modified": h.get("last-modified"),
+        "version_id": h.get("x-amz-version-id"),
+        "storage_class": h.get("x-amz-storage-class", "STANDARD"),
+        "checksum": checksum,
+        "metadata": {
+            name[len("x-amz-meta-"):]: value
+            for name, value in h.items()
+            if name.startswith("x-amz-meta-")
+        },
+    }
+
+
+def _print_description(d: dict) -> None:
+    checksum = d["checksum"]
+    rows = [
+        ("key", d["key"]),
+        ("etag", d["etag"]),
+        ("size", d["size"]),
+        ("content-type", d["content_type"]),
+        ("last-modified", d["last_modified"]),
+        ("version-id", d["version_id"]),
+        ("storage-class", d["storage_class"]),
+        ("checksum", f"{checksum['algorithm']} {checksum['value']} ({checksum['type']})" if checksum else None),
+    ]
+    for name, value in rows:
+        if value is not None:
+            print(f"{name + ':':<15}{value}")
+    for name, value in sorted(d["metadata"].items()):
+        print(f"{'meta ' + name + ':':<15}{value}")
 
 
 def head_main(argv=None) -> None:
     args = docopt(HEAD_USAGE, argv)
     (access_id, secret_key) = load_creds(args.get("--creds"))
     use_ssl = not args.get("--http")
+    bucket: str = args["<bucket>"]
+    failed = False
     with Connection(
         access_id, secret_key, args.get("--host"), args.get("--port"), use_ssl=use_ssl
     ) as s3:
-        for obj in args.get("<object>", []):
-            headers = s3.head_object(args.get("<bucket>"), obj)
-            if args.get("--json"):
-                print(dumps({"object": obj, "headers": dict(headers)}))
+        for i, key in enumerate(args["<object>"]):
+            try:
+                headers = s3.head_object(bucket, key)
+            except S3Error as e:
+                print(f"{key}: {str(e).splitlines()[0]}", file=sys.stderr)
+                failed = True
+                continue
+            d = _describe_object(bucket, key, headers)
+            if args.get("--etag"):
+                print(d["etag"])
+            elif args.get("--json"):
+                print(dumps(dict(d, headers=dict(headers))))
+            elif args.get("--raw"):
+                for name, value in headers:
+                    print(f"{name}: {value}")
             else:
-                for header, value in headers:
-                    print(f"{header}: {value}")
+                if i:
+                    print()
+                _print_description(d)
+    if failed:
+        sys.exit(EXIT_FAILURE)
 
 
 PUT_USAGE = """
 s3put -- Program puts an object into s3.
 
 Usage:
-    s3put [options] [--header=<header>]... <bucket> <object> [<file>]
+    s3put [options] <bucket> <object> [<file>]
 
 Options:
-    --host=<host>       Name of host.
-    --port=<port>       Port to connect to.
-    --creds=<creds>     Name of file to find aws access id and secret key.
-    --no-checksum       Disable checksum calculation (for stdin uploads)
-    --create-only       Only upload if object doesn't exist (returns 412 if exists)
-    --if-match=<etag>   Only upload if current ETag matches (optimistic locking)
-    --http              Use HTTP instead of HTTPS (useful in VPCs).
+    --host=<host>           Name of host.
+    --port=<port>           Port to connect to.
+    --creds=<creds>         Name of file to find aws access id and secret key.
+    --content-type=<type>   Content-Type to store with the object.
+    --guess-content-type    Infer the Content-Type from <object>'s extension.
+    --charset=<charset>     Record the text encoding of the bytes being sent,
+                            e.g. utf-8. Stored as the charset of the Content-Type.
+    --md5=<hex>             The body's MD5 as 32 hex digits, as md5 -q prints it.
+                            S3 checks the bytes it received against it and
+                            stores nothing if they differ.
+    --sha256=<hex>          The body's SHA-256 as 64 hex digits, as shasum -a 256
+                            prints it. Checked like --md5, and also recorded as
+                            the object's checksum, which s3get verifies.
+    --create-only           Only upload if the object doesn't exist.
+    --if-match=<etag>       Only upload if the object's ETag still matches.
+    --json                  Print the result as one JSON object instead of the ETag.
+    --http                  Use HTTP instead of HTTPS (useful in VPCs).
+
+On success the new object's ETag is printed on stdout, without quotes, ready
+for a later --if-match. For a single-part upload the ETag is the body's MD5,
+so with --md5 it equals the value given. With --json the line is instead an object with bucket,
+key, etag, version_id, checksum (SHA-256, base64; null for a file upload
+without --sha256)
+and content_type.
+
+Exit status: 0 stored; 3 the object exists (--create-only) or has changed
+(--if-match) and nothing was written; 1 any other failure, including a body
+that did not match --md5 or --sha256.
+
+<file> is streamed from disk. Without <file> the body is read from stdin and
+spooled to a temp file so it can be measured, hashed and retried; memory use
+stays constant either way. Nothing about the content type is guessed without
+the --guess-content-type flag.
 """
 
 
@@ -377,69 +526,80 @@ def get_input_fd(path: PathLike | None) -> BinaryIO:
         return open(path, "rb")
 
 
+def _digest_arg(args, flag: str, size: int, tool: str) -> bytes | None:
+    """A digest given on the command line as hex, quotes optional; None if absent.
+    Anything but exactly ``size`` bytes of hex is a usage error."""
+    if not args.get(flag):
+        return None
+    try:
+        digest = bytes.fromhex(_etag_arg(args[flag]) or "")
+    except ValueError:
+        digest = b""
+    if len(digest) != size:
+        print(f"{flag} must be {size * 2} hex digits, as {tool} prints: {args[flag]!r}", file=sys.stderr)
+        sys.exit(EXIT_USAGE)
+    return digest
+
+
 def put_main(argv=None) -> None:
     args = docopt(PUT_USAGE, argv)
     (access_id, secret_key) = load_creds(args.get("--creds"))
     use_ssl = not args.get("--http")
-    headers = {}
-    for header in args.get("--header", []):
-        try:
-            (key, value) = header.split(":", 1)
-            headers[key] = value
-        except ValueError:
-            raise ValueError(f"Header '{header}' is not of form key:value")
+    bucket: str = args["<bucket>"]
+    key: str = args["<object>"]
+    file_path = args.get("<file>")
+
+    content_type = args.get("--content-type")
+    if args.get("--guess-content-type"):
+        if content_type:
+            raise ValueError("--guess-content-type cannot be combined with --content-type")
+        content_type = guess_content_type(key, b"")
+
+    md5_hint = _digest_arg(args, "--md5", 16, "md5 -q")
+    sha256_hint = _digest_arg(args, "--sha256", 32, "shasum -a 256")
+
+    # A file is streamed from disk; stdin is handed to the library, which
+    # spools it to a temp file so it can be measured, hashed and retried.
+    source = open(file_path, "rb") if file_path is not None else nullcontext(get_input_fd(None))
 
     with Connection(
         access_id, secret_key, args.get("--host"), args.get("--port"), use_ssl=use_ssl
-    ) as s3:
-        file_path = args.get("<file>")
-
-        # Determine checksum setting
-        if args.get("--no-checksum"):
-            # User explicitly disabled checksumming
-            checksum_algorithm = None
-        else:
-            # Let put_object use default behavior:
-            # - stdin/bytes will get SHA256 auto-calculated
-            # - files will remain as file objects and skip checksumming
-            checksum_algorithm = None
-
-        # Handle ETag for conditional upload
-        # User provides ETag from command line (may or may not have quotes)
-        # Strip quotes if present to ensure consistent format
-        if_match = args.get("--if-match")
-        if if_match:
-            if_match = if_match.strip('"')
-
-        # Read stdin into bytes so checksums can be calculated
-        # For regular files, pass file object to avoid memory issues
-        if file_path is None:
-            # stdin - read into bytes for checksum calculation
-            if hasattr(sys.stdin, "buffer"):
-                data = sys.stdin.buffer.read()
-            else:
-                data = sys.stdin.read().encode("utf-8")
-        else:
-            # Regular file - pass as file object
-            data = open(file_path, "rb")
-
+    ) as s3, source as data:
         try:
-            (status, resp_headers) = s3.put_object(
-                args.get("<bucket>"),
-                args.get("<object>"),
+            result = s3.put_object2(
+                bucket,
+                key,
                 data,
-                headers,
-                checksum_algorithm=checksum_algorithm,
-                if_none_match=args.get("--create-only"),
-                if_match=if_match,
+                if_none_match=bool(args.get("--create-only")),
+                if_match=_etag_arg(args.get("--if-match")),
+                charset=args.get("--charset"),
+                content_type=content_type,
+                md5_hint=md5_hint,
+                sha256_hint=sha256_hint,
             )
-        finally:
-            # Close file if we opened it
-            if file_path is not None and hasattr(data, "close"):
-                data.close()
-        print("HTTP Code: ", status)
-        for header, value in resp_headers:
-            print(f"{header}: {value}")
+        except BodyMismatch as e:
+            flag = "--md5" if isinstance(e, BadDigest) else "--sha256"
+            print(f"Not stored: the body did not match {flag}", file=sys.stderr)
+            sys.exit(EXIT_FAILURE)
+        except S3Error as e:
+            print(str(e).splitlines()[0], file=sys.stderr)
+            sys.exit(EXIT_FAILURE)
+
+    if result is None:
+        what = "object already exists" if args.get("--create-only") else "object has changed"
+        print(f"Not stored: {what}", file=sys.stderr)
+        sys.exit(EXIT_CONDITION)
+    if args.get("--json"):
+        print(dumps({
+            "bucket": bucket,
+            "key": key,
+            "etag": result["etag"],
+            "version_id": result["version_id"],
+            "checksum": result["checksum"],
+            "content_type": content_type,
+        }))
+    else:
+        print(result["etag"])
 
 
 RM_USAGE = """
@@ -452,9 +612,19 @@ Options:
     --host=<host>       Name of host.
     --port=<port>       Port to connect to.
     --creds=<creds>     Name of file to find aws access id and secret key.
-    -v, --verbose       Be verbose when deleting files, showing them as they are removed.
+    --if-match=<etag>   Only delete if the object's ETag still matches. Takes
+                        exactly one <object>.
+    -v, --verbose       Print each key as it is deleted.
     --batch=<batch>     Batch size for s3 queries [default: 500].
     --http              Use HTTP instead of HTTPS (useful in VPCs).
+
+Without --if-match, deletes are idempotent: a key that does not exist is
+reported like one that did. A key S3 refuses is reported on stderr with S3's
+reason and the rest are still deleted.
+
+Exit status: 0 everything deleted; 3 the --if-match condition stopped the
+delete because the object has changed or no longer exists; 1 any other
+failure, after the remaining keys have been tried.
 """
 
 
@@ -462,18 +632,50 @@ def rm_main(argv=None) -> None:
     args = docopt(RM_USAGE, argv)
     (access_id, secret_key) = load_creds(args.get("--creds"))
     use_ssl = not args.get("--http")
+    bucket: str = args["<bucket>"]
+    keys: list[str] = args["<object>"]
+    verbose = bool(args.get("--verbose"))
+    if_match = _etag_arg(args.get("--if-match"))
+    if if_match and len(keys) != 1:
+        print("--if-match takes exactly one <object>", file=sys.stderr)
+        sys.exit(EXIT_USAGE)
+
     with Connection(
         access_id, secret_key, args.get("--host"), args.get("--port"), use_ssl=use_ssl
     ) as s3:
-        batch_size_str = args.get("--batch")
-        assert batch_size_str is not None  # docopt provides default string.
-        for key, result in s3.delete_objects(
-            args.get("<bucket>"),
-            args.get("<object>"),
-            int(batch_size_str),
-            not args.get("--verbose"),
-        ):
-            print(key, result)
+        if if_match:
+            # One key, one ETag: the single delete gives the full answer,
+            # including "gone", which a bulk delete would report as deleted.
+            try:
+                s3.delete_object(bucket, keys[0], if_match=if_match)
+            except PreconditionFailed:
+                print(f"Not deleted: {keys[0]} has changed", file=sys.stderr)
+                sys.exit(EXIT_CONDITION)
+            except NotFound:
+                print(f"Not deleted: {keys[0]} no longer exists", file=sys.stderr)
+                sys.exit(EXIT_CONDITION)
+            except S3Error as e:
+                print(f"{keys[0]}: {str(e).splitlines()[0]}", file=sys.stderr)
+                sys.exit(EXIT_FAILURE)
+            if verbose:
+                print(keys[0])
+            return
+
+        failed = False
+        try:
+            for outcome in s3.delete_objects2(
+                bucket, keys, batch_size=int(args["--batch"]), quiet=not verbose
+            ):
+                if outcome.deleted:
+                    print(outcome.key)  # only arrives with --verbose
+                else:
+                    failed = True
+                    print(f"{outcome.key}: {outcome.code}: {outcome.message}", file=sys.stderr)
+        except S3Error as e:
+            print(str(e).splitlines()[0], file=sys.stderr)
+            sys.exit(EXIT_FAILURE)
+    if failed:
+        sys.exit(EXIT_FAILURE)
 
 
 SIGN_USAGE = """
