@@ -120,7 +120,7 @@ def test_s3put_file(
     captured = capsys.readouterr()
     s3lib.ui.put_main([testbucket, testkey, path])
     captured = capsys.readouterr()
-    assert "HTTP Code:  200" in captured.out
+    assert captured.out.strip() == md5(testvalue).hexdigest()  # the ETag, unquoted
     assert captured.err == ""
     test_s3ls_list_bucket(capsys, testbucket)
     test_s3ls_list_bucket(capsys, testbucket, testkey, etag, size)
@@ -139,7 +139,7 @@ def test_s3put_symlink(tmp_path, capsys, testbucket, testkey, testkey2, testvalu
     captured = capsys.readouterr()
     s3lib.ui.put_main([testbucket, testkey, link_path])
     captured = capsys.readouterr()
-    assert "HTTP Code:  200" in captured.out
+    assert captured.out.strip() == md5(testvalue).hexdigest()  # the ETag, unquoted
     assert captured.err == ""
     test_s3ls_list_bucket(capsys, testbucket, testkey)
     test_s3get(capsys, testbucket, testkey, testvalue)
@@ -166,7 +166,7 @@ def test_s3put_pipe(
         monkeypatch.setattr("sys.stdin", r)
         s3lib.ui.put_main([testbucket, testkey])
     captured = capsys.readouterr()
-    assert "HTTP Code:  200" in captured.out
+    assert captured.out.strip() == md5(testvalue).hexdigest()  # the ETag, unquoted
     assert captured.err == ""
     test_s3ls_list_bucket(capsys, testbucket, testkey)
     test_s3get(capsys, testbucket, testkey, testvalue)
@@ -180,7 +180,7 @@ def test_s3cp(capsys, testbucket, testkey, testkey2):
     captured = capsys.readouterr()
     s3lib.ui.cp_main([testbucket, testkey, testbucket, testkey2])
     captured = capsys.readouterr()
-    assert "HTTP Code:  200" in captured.out
+    assert len(captured.out.strip()) == 32  # the copy's ETag, an unquoted MD5
     assert captured.err == ""
 
 
@@ -191,8 +191,10 @@ def test_s3head(capsys, testbucket, testkey, testvalue):
     captured = capsys.readouterr()
     etag = md5(testvalue).hexdigest()
     length = len(testvalue)
-    assert "content-length: " + str(length) in captured.out.lower()
-    assert ("etag: " + '"' + etag + '"') in captured.out.lower()
+    fields = dict(line.split(":", 1) for line in captured.out.splitlines())
+    assert fields["key"].strip() == testkey
+    assert fields["etag"].strip() == etag  # unquoted
+    assert fields["size"].strip() == str(length)
     assert captured.err == ""
 
 

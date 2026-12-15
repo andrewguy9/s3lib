@@ -100,18 +100,13 @@ def test_calculate_checksum_if_possible_bytes():
 
 
 def test_calculate_checksum_if_possible_string():
-    """Test conditional checksum calculation with string."""
-    data = "test data"
-    checksum = calculate_checksum_if_possible(data, "SHA256")
-
-    # Should match unconditional version
-    expected = calculate_checksum(data, "SHA256")
-    assert checksum == expected
+    """str is not hashed: text must be encoded (charset=) before it gets here."""
+    assert calculate_checksum_if_possible("test data", "SHA256") == ""
 
 
-def test_calculate_checksum_if_possible_empty_string():
-    """Test conditional checksum with empty string returns empty."""
-    checksum = calculate_checksum_if_possible("", "SHA256")
+def test_calculate_checksum_if_possible_empty_bytes():
+    """Test conditional checksum with empty bytes returns empty."""
+    checksum = calculate_checksum_if_possible(b"", "SHA256")
     assert checksum == ""
 
 

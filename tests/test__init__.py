@@ -213,7 +213,7 @@ def test_connection_reset_recovery():
         conn._connect = mock_connect
 
         with pytest.raises(ConnectionResetError):
-            conn._s3_request("GET", "bucket", "key", {}, {}, "")
+            conn._s3_request("GET", "bucket", "key", {}, {}, b"")
 
     # Should have tried 3 times (initial + 2 retries)
     assert call_count[0] == 3
@@ -250,42 +250,31 @@ def _make_mock_s3_get_request(status, headers=None, body=b""):
 
 
 def test_get_object_byte_range_headers():
-    """Test that byte_range correctly sets the Range header in _s3_get_request."""
+    """byte_range maps onto the HTTP Range header with HTTP's own omission rules."""
+    from unittest import mock
+
     conn = Connection("someaccess", b"somesecret")
-
     cases = [
-        ((0, None), "bytes=0-"),
-        ((None, None), "bytes=-"),
-        ((0, 499), "bytes=0-499"),
+        ((0, 499), "bytes=0-499"),  # first 500 bytes
         ((500, 999), "bytes=500-999"),
-        ((500, None), "bytes=500-"),
+        ((500, None), "bytes=500-"),  # to the end
+        ((None, 500), "bytes=-500"),  # suffix range: the LAST 500 bytes
+        ((0, None), "bytes=0-"),
     ]
-
-    for byte_range, expected_range in cases:
+    for byte_range, expected in cases:
         captured = {}
 
-        def fake(
-            bucket,
-            key,
-            if_match=None,
-            if_none_match=None,
-            byte_range=None,
-            extra_headers=None,
-        ):
-            from unittest import mock
+        def fake_request(method, bucket, key, args, headers, content, **kw):
+            captured["headers"] = dict(headers)
+            resp = mock.Mock()
+            resp.status = 206
+            resp.getheaders.return_value = []
+            resp.read.return_value = b""
+            return resp
 
-            captured["byte_range"] = byte_range
-            mock_resp = mock.Mock()
-            mock_resp.status = 206
-            mock_resp.getheaders.return_value = []
-            mock_resp.read.return_value = b""
-            return (mock_resp, {})
-
-        conn._s3_get_request = fake
+        conn._s3_request = fake_request
         conn.get_object("bucket", "key", byte_range=byte_range)
-        assert captured["byte_range"] == byte_range, (
-            f"expected byte_range={byte_range!r} to be passed through"
-        )
+        assert captured["headers"]["Range"] == expected, byte_range
 
 
 def test_s3_get_request_rejects_200_for_range():
@@ -409,6 +398,42 @@ def test_get_object2_stream_early_exit_closes():
     mock_resp.close.assert_called_once()
 
 
+def test_get_object2_early_exit_disconnects():
+    """An abandoned body leaves unread bytes on the socket, so the socket must go."""
+    from unittest import mock
+
+    conn = Connection("someaccess", b"somesecret")
+    mock_resp = mock.Mock()
+    mock_resp.read.return_value = b"some data"
+    conn._s3_get_request = lambda *a, **kw: (mock_resp, {})
+    conn._disconnect = mock.Mock()
+
+    stream, _ = conn.get_object2("bucket", "key")
+    with stream:
+        stream.read(4)
+
+    conn._disconnect.assert_called_once()
+    assert conn._outstanding_response is None
+
+
+def test_get_object2_exhausted_keeps_connection():
+    """A fully read body leaves the socket clean, so it is kept for reuse."""
+    from unittest import mock
+
+    conn = Connection("someaccess", b"somesecret")
+    mock_resp = mock.Mock()
+    mock_resp.read.side_effect = [b"data", b""]
+    conn._s3_get_request = lambda *a, **kw: (mock_resp, {})
+    conn._disconnect = mock.Mock()
+
+    stream, _ = conn.get_object2("bucket", "key")
+    with stream:
+        while stream.read(65536):
+            pass
+
+    conn._disconnect.assert_not_called()
+
+
 def test_get_object2_on_close_called_on_exit():
     """on_close callback fires when the stream context manager exits."""
     from unittest import mock
@@ -473,7 +498,7 @@ def test_put_object2_returns_put_result():
     conn = Connection("someaccess", b"somesecret")
 
     resp_headers = [
-        ("etag", '"abc123"'),
+        ("ETag", '"abc123"'),  # as S3 spells it
         ("x-amz-version-id", "v1"),
         ("x-amz-checksum-sha256", "base64checksum=="),
     ]
@@ -520,6 +545,7 @@ def test_put_object2_if_none_match_returns_none_on_412():
     mock_resp = mock.Mock()
     mock_resp.status = 412
     mock_resp.read.return_value = b""
+    mock_resp.getheaders.return_value = [("x-amz-request-id", "RID412")]
 
     conn._s3_request = lambda *a, **kw: mock_resp
 
@@ -538,6 +564,7 @@ def test_put_object2_if_match_returns_none_on_412():
     mock_resp = mock.Mock()
     mock_resp.status = 412
     mock_resp.read.return_value = b""
+    mock_resp.getheaders.return_value = [("x-amz-request-id", "RID412")]
 
     conn._s3_request = lambda *a, **kw: mock_resp
 
@@ -546,7 +573,7 @@ def test_put_object2_if_match_returns_none_on_412():
 
 
 def test_put_object_raises_precondition_failed_on_412():
-    """put_object raises PreconditionFailed (not ValueError) when condition fails."""
+    """put_object raises PreconditionFailed, now an S3Error, when condition fails."""
     from unittest import mock
 
     from s3lib import Connection, PreconditionFailed
@@ -556,11 +583,13 @@ def test_put_object_raises_precondition_failed_on_412():
     mock_resp = mock.Mock()
     mock_resp.status = 412
     mock_resp.read.return_value = b""
+    mock_resp.getheaders.return_value = [("x-amz-request-id", "RID412")]
 
     conn._s3_request = lambda *a, **kw: mock_resp
 
-    with pytest.raises(PreconditionFailed):
+    with pytest.raises(PreconditionFailed) as info:
         conn.put_object("bucket", "key", b"data", if_none_match=True)
+    assert info.value.request_id == "RID412"
 
 
 def test_automatic_region_discovery():
