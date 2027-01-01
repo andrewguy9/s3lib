@@ -58,6 +58,22 @@ s3ls mybucket
 s3ls mybucket --prefix logs/2024/
 ```
 
+Browse grouped prefixes without enumerating every object beneath them:
+
+```bash
+s3ls mybucket --prefix photos/ --delimiter /
+# PREFIX  photos/2025/
+# PREFIX  photos/2026/
+# OBJECT  photos/index.json
+```
+
+With `--delimiter`, text rows start with `PREFIX` or `OBJECT`, followed by a tab.
+`--fields` selects columns for object rows; prefix rows contain only the prefix.
+JSON rows include `"Type": "object"` or `"Type": "common_prefix"`; common-prefix
+rows carry `Prefix` and no object metadata. Without a delimiter, output is unchanged.
+The delimiter is passed directly to S3, including non-slash strings such as `::`.
+S3 directory buckets support only `/` as a delimiter.
+
 Choose fields. They come tab-separated in the order given, with the ETag unquoted like every other command prints it:
 
 ```bash
@@ -80,6 +96,7 @@ Options:
 - `--creds FILE` - Path to credentials file
 - `--mark MARKER` - Start listing from this key
 - `--prefix PREFIX` - Filter by prefix
+- `--delimiter DELIMITER` - Group keys by delimiter (requires a bucket)
 - `--batch SIZE` - Batch size for API calls (default: 1000)
 - `--json` - One JSON object per line
 - `--http` - Use HTTP instead of HTTPS
@@ -644,6 +661,16 @@ with Connection(access_id, secret) as s3:
     for obj in s3.list_bucket2("mybucket"):
         print(obj['Key'], obj['Size'], obj['LastModified'])
 
+    # Delimited listings yield CommonPrefix values alongside objects.
+    # list_bucket returns str | CommonPrefix; list_bucket2 returns dict | CommonPrefix.
+    from s3lib import CommonPrefix
+
+    for entry in s3.list_bucket2("mybucket", prefix="photos/", delimiter="/"):
+        if isinstance(entry, CommonPrefix):
+            print("PREFIX", entry.prefix)
+        else:
+            print("OBJECT", entry["Key"])
+
     # Object metadata
     headers = s3.head_object("mybucket", "file.txt")
 
@@ -692,6 +719,13 @@ with Connection(access_id, secret) as s3:
     for o in s3.delete_objects2("mybucket", [("a.txt", etag_a), ("b.txt", etag_b)]):
         print(o.key, o.deleted, o.code)
 ```
+
+Delimited listings preserve the order of entries in each S3 response. Common
+prefixes count toward `batch_size` (the S3 per-request result limit), just as
+objects do. Both listing methods use ListObjectsV2 continuation tokens, including
+when a page contains only common prefixes. To browse a returned prefix, list
+again using its exact value as `prefix` and the same `delimiter`. No key or
+delimiter normalization is performed, and common prefixes are not objects.
 
 ### Errors
 

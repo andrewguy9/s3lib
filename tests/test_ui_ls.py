@@ -7,7 +7,7 @@ from unittest import mock
 import pytest
 
 import s3lib.ui
-from s3lib import Connection
+from s3lib import CommonPrefix, Connection
 from s3lib.errors import NoSuchBucket
 
 OBJS = [
@@ -26,8 +26,8 @@ def creds(monkeypatch):
 def _listing(objs=OBJS):
     seen = {}
 
-    def fake(self, bucket, start=None, prefix=None, batch_size=None):
-        seen.update(bucket=bucket, start=start, prefix=prefix, batch_size=batch_size)
+    def fake(self, bucket, start=None, prefix=None, batch_size=None, *, delimiter=None):
+        seen.update(bucket=bucket, start=start, prefix=prefix, batch_size=batch_size, delimiter=delimiter)
         yield from objs
 
     return mock.patch.object(Connection, "list_bucket2", fake), seen
@@ -38,7 +38,9 @@ def test_s3ls_default_prints_keys(creds, capsys):
     with patch:
         s3lib.ui.ls_main(["bucket", "--prefix", "dir/", "--mark", "a", "--batch", "7"])
     assert capsys.readouterr() == ("a.txt\ndir/b\tc.bin\n", "")
-    assert seen == {"bucket": "bucket", "start": "a", "prefix": "dir/", "batch_size": 7}  # an int now
+    assert seen == {
+        "bucket": "bucket", "start": "a", "prefix": "dir/", "batch_size": 7, "delimiter": None,
+    }
 
 
 def test_s3ls_fields_are_tab_separated_with_etag_unquoted(creds, capsys):
@@ -106,3 +108,38 @@ def test_s3ls_closed_pipe_exits_quietly(creds, capsys):
         s3lib.ui.ls_main(["bucket"])
     assert e.value.code == 1
     assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize('delimiter', ['/', '::'])
+def test_s3ls_delimiter_labels_rows(creds, capsys, delimiter):
+    prefix = CommonPrefix('dir' + delimiter)
+    patch, seen = _listing([prefix, OBJS[0]])
+    with patch:
+        s3lib.ui.ls_main(['bucket', '--delimiter', delimiter])
+    assert seen['delimiter'] == delimiter
+    assert capsys.readouterr() == (f'PREFIX\tdir{delimiter}\nOBJECT\ta.txt\n', '')
+
+
+def test_s3ls_delimiter_fields_apply_only_to_objects(creds, capsys):
+    patch, _ = _listing([CommonPrefix('dir/'), OBJS[0]])
+    with patch:
+        s3lib.ui.ls_main(['bucket', '--delimiter', '/', '--fields', 'Size', 'ETag'])
+    assert capsys.readouterr().out == 'PREFIX\tdir/\nOBJECT\t12\te1\n'
+
+
+def test_s3ls_delimiter_json_distinguishes_types(creds, capsys):
+    patch, _ = _listing([CommonPrefix('dir/'), OBJS[1]])
+    with patch:
+        s3lib.ui.ls_main(['bucket', '--delimiter', '/', '--json'])
+    records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert records[0] == {'Type': 'common_prefix', 'Prefix': 'dir/'}
+    assert records[1]['Type'] == 'object'
+    assert records[1]['Size'] == 0
+    assert records[1]['Key'] == 'dir/b\tc.bin'
+
+
+def test_s3ls_delimiter_requires_bucket(creds, capsys):
+    with pytest.raises(SystemExit) as exc:
+        s3lib.ui.ls_main(['--delimiter', '/'])
+    assert exc.value.code == 2
+    assert capsys.readouterr().err == '--delimiter requires a bucket.\n'
