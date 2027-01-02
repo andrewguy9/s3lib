@@ -37,7 +37,8 @@ def connection(monkeypatch, pages):
 
 @pytest.mark.parametrize('method', ['list_bucket', 'list_bucket2'])
 @pytest.mark.parametrize('delimiter', ['/', '::', ' ', ''])
-def test_delimited_listing_and_pagination(monkeypatch, method, delimiter):
+@pytest.mark.parametrize('positional', [False, True])
+def test_delimited_listing_and_pagination(monkeypatch, method, delimiter, positional):
     prefix = 'root' + delimiter
     grouped = CommonPrefix(prefix + 'group' + delimiter)
     obj = {'Key': prefix + 'object', 'Size': '12'}
@@ -47,9 +48,11 @@ def test_delimited_listing_and_pagination(monkeypatch, method, delimiter):
         page([obj, grouped], 'second-token'),
         page([ending]),
     ])
-    actual = list(getattr(conn, method)(
-        'bucket', 'start', prefix, 2, delimiter=delimiter,
-    ))
+    listing = getattr(conn, method)
+    if positional:
+        actual = list(listing('bucket', 'start', prefix, 2, delimiter))
+    else:
+        actual = list(listing('bucket', 'start', prefix, 2, delimiter=delimiter))
     assert actual == [grouped, obj if method == 'list_bucket2' else obj['Key'],
                       grouped, ending if method == 'list_bucket2' else ending['Key']]
     queries = [call.args[3] for call in request.call_args_list]
@@ -81,5 +84,4 @@ def test_parser_preserves_response_order_and_metadata():
     obj = {'Key': 'a/', 'Size': '0', 'ETag': '"etag"'}
     prefix = CommonPrefix('a/b/')
     xml = page([obj, prefix, {'Key': 'c'}])
-    assert _parse_list_response(xml, include_common_prefixes=True) == ([obj, prefix, {'Key': 'c'}], None)
-    assert _parse_list_response(xml) == ([obj, {'Key': 'c'}], None)
+    assert _parse_list_response(xml) == ([obj, prefix, {'Key': 'c'}], None)

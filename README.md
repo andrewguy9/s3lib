@@ -72,6 +72,9 @@ With `--delimiter`, text rows start with `PREFIX` or `OBJECT`, followed by a tab
 JSON rows include `"Type": "object"` or `"Type": "common_prefix"`; common-prefix
 rows carry `Prefix` and no object metadata. Without a delimiter, output is unchanged.
 The delimiter is passed directly to S3, including non-slash strings such as `::`.
+S3 returns grouped keys as `CommonPrefixes` entries, separate from the actual
+objects in `Contents`. s3lib exposes those entries as `CommonPrefix` values so
+callers can browse the grouped prefixes; they have no object metadata.
 S3 directory buckets support only `/` as a delimiter.
 
 Choose fields. They come tab-separated in the order given, with the ETag unquoted like every other command prints it:

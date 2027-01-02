@@ -487,35 +487,12 @@ class Connection:
         buckets = _parse_get_service_response(xml)
         yield from buckets
 
-    @overload
     def list_bucket2(
         self,
         bucket: str,
         start: str | None = None,
         prefix: str | None = None,
         batch_size: int | None = None,
-        *,
-        delimiter: None = None,
-    ) -> Generator[dict[str, str | None], None, None]: ...
-
-    @overload
-    def list_bucket2(
-        self,
-        bucket: str,
-        start: str | None = None,
-        prefix: str | None = None,
-        batch_size: int | None = None,
-        *,
-        delimiter: str | None,
-    ) -> Generator[dict[str, str | None] | CommonPrefix, None, None]: ...
-
-    def list_bucket2(
-        self,
-        bucket: str,
-        start: str | None = None,
-        prefix: str | None = None,
-        batch_size: int | None = None,
-        *,
         delimiter: str | None = None,
     ) -> Generator[dict[str, str | None] | CommonPrefix, None, None]:
         """Yield object metadata; with a delimiter, also yield CommonPrefix values."""
@@ -523,9 +500,9 @@ class Connection:
         more = True
         while more:
             xml = self._s3_list_request(
-                bucket, continuation_token, start, prefix, batch_size, delimiter=delimiter
+                bucket, continuation_token, start, prefix, batch_size, delimiter
             )
-            objects, next_token = _parse_list_response(xml, include_common_prefixes=delimiter is not None)
+            objects, next_token = _parse_list_response(xml)
             yield from objects
             # For v2 API, use continuation token from response (not last key)
             continuation_token = next_token
@@ -533,39 +510,16 @@ class Connection:
             # After first request, start parameter is no longer used (v2 uses continuation token)
             start = None
 
-    @overload
     def list_bucket(
         self,
         bucket: str,
         start: str | None = None,
         prefix: str | None = None,
         batch_size: int | None = None,
-        *,
-        delimiter: None = None,
-    ) -> Generator[str, None, None]: ...
-
-    @overload
-    def list_bucket(
-        self,
-        bucket: str,
-        start: str | None = None,
-        prefix: str | None = None,
-        batch_size: int | None = None,
-        *,
-        delimiter: str | None,
-    ) -> Generator[str | CommonPrefix, None, None]: ...
-
-    def list_bucket(
-        self,
-        bucket: str,
-        start: str | None = None,
-        prefix: str | None = None,
-        batch_size: int | None = None,
-        *,
         delimiter: str | None = None,
     ) -> Generator[str | CommonPrefix, None, None]:
         """Yield object keys; with a delimiter, also yield CommonPrefix values."""
-        for obj in self.list_bucket2(bucket, start, prefix, batch_size, delimiter=delimiter):
+        for obj in self.list_bucket2(bucket, start, prefix, batch_size, delimiter):
             if isinstance(obj, CommonPrefix):
                 yield obj
                 continue
@@ -1399,7 +1353,6 @@ class Connection:
         start_after: str | None = None,
         prefix: str | None = None,
         max_keys: int | None = None,
-        *,
         delimiter: str | None = None,
     ) -> bytes:
         """List bucket using ListObjectsV2 API."""
@@ -2910,9 +2863,9 @@ LIST_BUCKET_ALL_ATTRIBUTES = LIST_BUCKET_ATTRIBUTES + LIST_BUCKET_CHECKSUM_ATTRI
 
 
 def _parse_list_response(
-    xml: bytes, *, include_common_prefixes: bool = False,
+    xml: bytes,
 ) -> tuple[list[dict[str, str | None] | CommonPrefix], str | None]:
-    """Parse ListObjectsV2 response."""
+    """Parse objects from Contents and grouped prefixes from CommonPrefixes."""
     ns = {"ListBucketResult": "http://s3.amazonaws.com/doc/2006-03-01/"}
     ns_str = "{http://s3.amazonaws.com/doc/2006-03-01/}"
     next_token_path = "ListBucketResult:NextContinuationToken"
@@ -2926,7 +2879,8 @@ def _parse_list_response(
     for entry in tree:
         if entry.tag == f"{ns_str}Contents":
             items.append({child.tag.replace(ns_str, ""): child.text for child in entry})
-        elif include_common_prefixes and entry.tag == f"{ns_str}CommonPrefixes":
+        # S3 groups keys here instead of returning them as Contents entries.
+        elif entry.tag == f"{ns_str}CommonPrefixes":
             prefix = entry.find(f"{ns_str}Prefix")
             if prefix is not None:
                 items.append(CommonPrefix(prefix.text or ""))
