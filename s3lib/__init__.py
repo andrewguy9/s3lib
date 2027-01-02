@@ -488,10 +488,10 @@ class Connection:
         batch_size: int | None = None,
         delimiter: str | None = None,
     ) -> Generator[dict[str, str | None], None, None]:
-        """Yield dictionaries with Key and Type (object or prefix), in key order.
+        """Yield object dictionaries with Key and metadata, or prefix dictionaries.
 
-        Object results include S3 metadata. Prefix results contain only Key and
-        Type, and are returned only when a delimiter is supplied.
+        Prefix results contain only Prefix and are returned only when a delimiter
+        is supplied. Objects and prefixes are merged in lexicographic order.
         """
         continuation_token = None
         more = True
@@ -517,8 +517,8 @@ class Connection:
     ) -> Generator[str, None, None]:
         """Yield object keys and, with a delimiter, grouped prefix strings in key order."""
         for obj in self.list_bucket2(bucket, start, prefix, batch_size, delimiter):
-            key = obj[LIST_BUCKET_KEY]
-            assert key is not None  # Every object or prefix result has a Key.
+            key = obj[LIST_BUCKET_KEY] if LIST_BUCKET_KEY in obj else obj["Prefix"]
+            assert key is not None  # Every result has an object key or a prefix.
             yield key
 
     def get_object(
@@ -2853,7 +2853,7 @@ LIST_BUCKET_CHECKSUM_ATTRIBUTES = [
     # Use s3head or s3get to retrieve actual checksum values
 ]
 # All possible attributes
-LIST_BUCKET_ALL_ATTRIBUTES = LIST_BUCKET_ATTRIBUTES + LIST_BUCKET_CHECKSUM_ATTRIBUTES + ["Type"]
+LIST_BUCKET_ALL_ATTRIBUTES = LIST_BUCKET_ATTRIBUTES + LIST_BUCKET_CHECKSUM_ATTRIBUTES
 
 
 def _parse_list_response(
@@ -2874,15 +2874,14 @@ def _parse_list_response(
     for entry in tree:
         if entry.tag == f"{ns_str}Contents":
             obj = {child.tag.replace(ns_str, ""): child.text for child in entry}
-            obj["Type"] = "object"
             objects.append(obj)
         elif entry.tag == f"{ns_str}CommonPrefixes":
             prefix = entry.find(f"{ns_str}Prefix")
             if prefix is not None:
-                prefixes.append({"Key": prefix.text or "", "Type": "prefix"})
+                prefixes.append({"Prefix": prefix.text or ""})
     # S3 orders each collection separately. Merge them before yielding the page
     # so an object's position relative to a common prefix does not depend on XML order.
-    items = list(merge(objects, prefixes, key=lambda item: item["Key"] or ""))
+    items = list(merge(objects, prefixes, key=lambda item: (item["Key"] if "Key" in item else item["Prefix"]) or ""))
     return (items, next_token)
 
 

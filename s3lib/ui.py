@@ -89,11 +89,10 @@ every other command. Keys may contain tabs and newlines, which the
 tab-separated form cannot represent; use --json when that matters.
 
 With --delimiter, text rows begin with PREFIX or OBJECT. Prefix rows contain
-only the prefix; --fields applies to object rows. JSON rows include Type
-(object or prefix) and Key for both kinds of result.
+only the prefix; --fields applies to object rows. JSON object rows contain
+Key and metadata; prefix rows contain only Prefix.
 
 Available fields:
-    Result type: Type (object or prefix)
     Standard: {LIST_BUCKET_ATTRIBUTES_STR}
     Checksums: {LIST_BUCKET_CHECKSUM_ATTRIBUTES_STR}
 
@@ -174,14 +173,11 @@ def ls_main(argv=None) -> None:
                 )
                 for obj in objs:
                     record = _ls_record(obj)
-                    is_prefix = record.get("Type") == "prefix"
+                    is_prefix = "Prefix" in record
                     if args.get("--json"):
-                        # Keep the legacy JSON shape for undelimited CLI listings.
-                        if delimiter is None:
-                            record.pop("Type", None)
                         print(dumps(record), file=outfile)
                     elif is_prefix:
-                        print(f"PREFIX\t{record[LIST_BUCKET_KEY]}", file=outfile)
+                        print(f"PREFIX\t{record['Prefix']}", file=outfile)
                     else:
                         # Empty string for a field S3 did not send (e.g. no checksum);
                         # a Size of 0 is still "0".

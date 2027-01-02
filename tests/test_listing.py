@@ -59,10 +59,9 @@ def test_delimited_listing_and_pagination(monkeypatch, method, delimiter, positi
         actual = list(listing('bucket', 'start', prefix, 2, delimiter))
     else:
         actual = list(listing('bucket', 'start', prefix, 2, delimiter=delimiter))
-    expected = [dict(ending, Type='object'), {'Key': first_group, 'Type': 'prefix'},
-                {'Key': second_group, 'Type': 'prefix'}, {'Key': third_group, 'Type': 'prefix'},
-                dict(obj, Type='object')]
-    assert actual == (expected if method == 'list_bucket2' else [entry['Key'] for entry in expected])
+    expected = [ending, {'Prefix': first_group}, {'Prefix': second_group}, {'Prefix': third_group}, obj]
+    assert actual == (expected if method == 'list_bucket2'
+                      else [entry.get('Key', entry.get('Prefix')) for entry in expected])
     queries = [call.args[3] for call in request.call_args_list]
     common = {'list-type': '2', 'prefix': prefix, 'max-keys': '2', 'delimiter': delimiter}
     assert queries == [dict(common, **{'start-after': 'start'}),
@@ -79,11 +78,11 @@ def test_empty_listing(monkeypatch, method, delimiter):
 
 
 @pytest.mark.parametrize('method', ['list_bucket', 'list_bucket2'])
-def test_undelimited_listing_preserves_values_and_adds_object_type(monkeypatch, method):
+def test_undelimited_listing_is_unchanged(monkeypatch, method):
     objects = [{'Key': 'a/b', 'Size': '1'}, {'Key': 'a/c', 'Size': '0'}]
     conn, request = connection(monkeypatch, [page(objects[:1], 'token'), page(objects[1:])])
     assert list(getattr(conn, method)('bucket')) == (
-        [dict(obj, Type='object') for obj in objects] if method == 'list_bucket2' else ['a/b', 'a/c']
+        objects if method == 'list_bucket2' else ['a/b', 'a/c']
     )
     assert all('delimiter' not in call.args[3] for call in request.call_args_list)
 
@@ -93,8 +92,7 @@ def test_parser_merges_collections_in_key_order(prefixes_first):
     obj = {'Key': 'b.json', 'Size': '0', 'ETag': '"etag"'}
     xml = page(['a/', obj, 'c/', {'Key': 'z.json'}], prefixes_first=prefixes_first)
     assert _parse_list_response(xml) == ([
-        {'Key': 'a/', 'Type': 'prefix'}, dict(obj, Type='object'),
-        {'Key': 'c/', 'Type': 'prefix'}, {'Key': 'z.json', 'Type': 'object'},
+        {'Prefix': 'a/'}, obj, {'Prefix': 'c/'}, {'Key': 'z.json'},
     ], None)
 
 
@@ -105,11 +103,11 @@ def test_merged_order_across_pages_with_unicode_and_non_slash_delimiter(monkeypa
         page([{'Key': 'd'}, 'é::', {'Key': '日'}]),
     ])
     actual = list(getattr(conn, method)('bucket', delimiter='::'))
-    keys = [entry['Key'] for entry in actual] if method == 'list_bucket2' else actual
+    keys = [entry.get('Key', entry.get('Prefix')) for entry in actual] if method == 'list_bucket2' else actual
     assert keys == ['a::', 'b', 'c::', 'd', 'é::', '日']
 
 
 def test_object_ending_in_delimiter_is_still_an_object():
     assert _parse_list_response(page([{'Key': 'a/', 'Size': '0'}, 'b/']))[0] == [
-        {'Key': 'a/', 'Size': '0', 'Type': 'object'}, {'Key': 'b/', 'Type': 'prefix'},
+        {'Key': 'a/', 'Size': '0'}, {'Prefix': 'b/'},
     ]
