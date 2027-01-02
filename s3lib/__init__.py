@@ -6,6 +6,7 @@ import zlib
 from binascii import b2a_base64
 from collections.abc import Generator, Iterable
 from hashlib import md5, sha1, sha256
+from heapq import merge
 from hmac import new as hmac_new
 from http.client import (
     NO_CONTENT,
@@ -59,7 +60,6 @@ __all__ = [
     "ConnectionLease",
     "DEFAULT_RETRIES",
     # results and payload types
-    "CommonPrefix",
     "S3ByteStream",
     "PutResult",
     "GetResult",
@@ -90,13 +90,6 @@ __all__ = [
     "ConnectionLifecycleError",
 ]
 from .types import CONTENT, WIRE_CONTENT, ContentTyper, Readable, SeekTell, HasFileno
-
-
-@dataclass(frozen=True)
-class CommonPrefix:
-    """A service-grouped prefix from a delimited listing, with no object metadata."""
-
-    prefix: str
 
 
 # Configure module-level logger
@@ -494,8 +487,12 @@ class Connection:
         prefix: str | None = None,
         batch_size: int | None = None,
         delimiter: str | None = None,
-    ) -> Generator[dict[str, str | None] | CommonPrefix, None, None]:
-        """Yield object metadata; with a delimiter, also yield CommonPrefix values."""
+    ) -> Generator[dict[str, str | None], None, None]:
+        """Yield dictionaries with Key and Type (object or prefix), in key order.
+
+        Object results include S3 metadata. Prefix results contain only Key and
+        Type, and are returned only when a delimiter is supplied.
+        """
         continuation_token = None
         more = True
         while more:
@@ -517,14 +514,11 @@ class Connection:
         prefix: str | None = None,
         batch_size: int | None = None,
         delimiter: str | None = None,
-    ) -> Generator[str | CommonPrefix, None, None]:
-        """Yield object keys; with a delimiter, also yield CommonPrefix values."""
+    ) -> Generator[str, None, None]:
+        """Yield object keys and, with a delimiter, grouped prefix strings in key order."""
         for obj in self.list_bucket2(bucket, start, prefix, batch_size, delimiter):
-            if isinstance(obj, CommonPrefix):
-                yield obj
-                continue
             key = obj[LIST_BUCKET_KEY]
-            assert key is not None  # S3 always sends <Key> for every <Contents>
+            assert key is not None  # Every object or prefix result has a Key.
             yield key
 
     def get_object(
@@ -2859,12 +2853,12 @@ LIST_BUCKET_CHECKSUM_ATTRIBUTES = [
     # Use s3head or s3get to retrieve actual checksum values
 ]
 # All possible attributes
-LIST_BUCKET_ALL_ATTRIBUTES = LIST_BUCKET_ATTRIBUTES + LIST_BUCKET_CHECKSUM_ATTRIBUTES
+LIST_BUCKET_ALL_ATTRIBUTES = LIST_BUCKET_ATTRIBUTES + LIST_BUCKET_CHECKSUM_ATTRIBUTES + ["Type"]
 
 
 def _parse_list_response(
     xml: bytes,
-) -> tuple[list[dict[str, str | None] | CommonPrefix], str | None]:
+) -> tuple[list[dict[str, str | None]], str | None]:
     """Parse objects from Contents and grouped prefixes from CommonPrefixes."""
     ns = {"ListBucketResult": "http://s3.amazonaws.com/doc/2006-03-01/"}
     ns_str = "{http://s3.amazonaws.com/doc/2006-03-01/}"
@@ -2875,15 +2869,20 @@ def _parse_list_response(
     next_token_elem = tree.find(next_token_path, ns)
     next_token = next_token_elem.text if next_token_elem is not None else None
 
-    items: list[dict[str, str | None] | CommonPrefix] = []
+    objects: list[dict[str, str | None]] = []
+    prefixes: list[dict[str, str | None]] = []
     for entry in tree:
         if entry.tag == f"{ns_str}Contents":
-            items.append({child.tag.replace(ns_str, ""): child.text for child in entry})
-        # S3 groups keys here instead of returning them as Contents entries.
+            obj = {child.tag.replace(ns_str, ""): child.text for child in entry}
+            obj["Type"] = "object"
+            objects.append(obj)
         elif entry.tag == f"{ns_str}CommonPrefixes":
             prefix = entry.find(f"{ns_str}Prefix")
             if prefix is not None:
-                items.append(CommonPrefix(prefix.text or ""))
+                prefixes.append({"Key": prefix.text or "", "Type": "prefix"})
+    # S3 orders each collection separately. Merge them before yielding the page
+    # so an object's position relative to a common prefix does not depend on XML order.
+    items = list(merge(objects, prefixes, key=lambda item: item["Key"] or ""))
     return (items, next_token)
 
 

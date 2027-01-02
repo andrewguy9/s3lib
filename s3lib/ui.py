@@ -20,7 +20,6 @@ from . import (
     BodyMismatch,
     ChecksumMismatch,
     Connection,
-    CommonPrefix,
     NotFound,
     PreconditionFailed,
     S3Error,
@@ -91,9 +90,10 @@ tab-separated form cannot represent; use --json when that matters.
 
 With --delimiter, text rows begin with PREFIX or OBJECT. Prefix rows contain
 only the prefix; --fields applies to object rows. JSON rows include Type
-(object or common_prefix), with Prefix for common prefixes.
+(object or prefix) and Key for both kinds of result.
 
 Available fields:
+    Result type: Type (object or prefix)
     Standard: {LIST_BUCKET_ATTRIBUTES_STR}
     Checksums: {LIST_BUCKET_CHECKSUM_ATTRIBUTES_STR}
 
@@ -173,17 +173,15 @@ def ls_main(argv=None) -> None:
                     delimiter=delimiter,
                 )
                 for obj in objs:
-                    if isinstance(obj, CommonPrefix):
-                        if args.get("--json"):
-                            print(dumps({"Type": "common_prefix", "Prefix": obj.prefix}), file=outfile)
-                        else:
-                            print(f"PREFIX\t{obj.prefix}", file=outfile)
-                        continue
                     record = _ls_record(obj)
-                    if delimiter is not None:
-                        record["Type"] = "object"
+                    is_prefix = record.get("Type") == "prefix"
                     if args.get("--json"):
+                        # Keep the legacy JSON shape for undelimited CLI listings.
+                        if delimiter is None:
+                            record.pop("Type", None)
                         print(dumps(record), file=outfile)
+                    elif is_prefix:
+                        print(f"PREFIX\t{record[LIST_BUCKET_KEY]}", file=outfile)
                     else:
                         # Empty string for a field S3 did not send (e.g. no checksum);
                         # a Size of 0 is still "0".

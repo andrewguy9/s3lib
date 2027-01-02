@@ -69,12 +69,12 @@ s3ls mybucket --prefix photos/ --delimiter /
 
 With `--delimiter`, text rows start with `PREFIX` or `OBJECT`, followed by a tab.
 `--fields` selects columns for object rows; prefix rows contain only the prefix.
-JSON rows include `"Type": "object"` or `"Type": "common_prefix"`; common-prefix
-rows carry `Prefix` and no object metadata. Without a delimiter, output is unchanged.
+JSON rows include `Key` and `"Type": "object"` or `"Type": "prefix"`; prefix
+rows have no object metadata. Without a delimiter, CLI output is unchanged.
 The delimiter is passed directly to S3, including non-slash strings such as `::`.
 S3 returns grouped keys as `CommonPrefixes` entries, separate from the actual
-objects in `Contents`. s3lib exposes those entries as `CommonPrefix` values so
-callers can browse the grouped prefixes; they have no object metadata.
+objects in `Contents`. s3lib merges the two collections into lexicographic key
+order for general-purpose buckets.
 S3 directory buckets support only `/` as a delimiter.
 
 Choose fields. They come tab-separated in the order given, with the ETag unquoted like every other command prints it:
@@ -89,7 +89,7 @@ One JSON object per line with every field S3 returned. Keys may contain tabs and
 s3ls --json mybucket
 ```
 
-Available fields: Key, LastModified, ETag, Size, StorageClass, ChecksumAlgorithm, ChecksumType. A misspelled field is an error, not an empty column.
+Available fields: Key, Type, LastModified, ETag, Size, StorageClass, ChecksumAlgorithm, ChecksumType. A misspelled field is an error, not an empty column.
 
 Options:
 
@@ -664,15 +664,13 @@ with Connection(access_id, secret) as s3:
     for obj in s3.list_bucket2("mybucket"):
         print(obj['Key'], obj['Size'], obj['LastModified'])
 
-    # Delimited listings yield CommonPrefix values alongside objects.
-    # list_bucket returns str | CommonPrefix; list_bucket2 returns dict | CommonPrefix.
-    from s3lib import CommonPrefix
+    # list_bucket always yields strings: keys and, with a delimiter, prefixes.
+    for key_or_prefix in s3.list_bucket("mybucket", prefix="photos/", delimiter="/"):
+        print(key_or_prefix)
 
+    # list_bucket2 always yields dicts with Key and a mandatory Type.
     for entry in s3.list_bucket2("mybucket", prefix="photos/", delimiter="/"):
-        if isinstance(entry, CommonPrefix):
-            print("PREFIX", entry.prefix)
-        else:
-            print("OBJECT", entry["Key"])
+        print(entry["Type"], entry["Key"])
 
     # Object metadata
     headers = s3.head_object("mybucket", "file.txt")
@@ -723,8 +721,20 @@ with Connection(access_id, secret) as s3:
         print(o.key, o.deleted, o.code)
 ```
 
-Delimited listings preserve the order of entries in each S3 response. Common
-prefixes count toward `batch_size` (the S3 per-request result limit), just as
+`list_bucket()` always returns strings. With a delimiter, they include grouped
+prefixes as well as actual object keys. It leaves distinguishing them to the caller;
+an object key can also end with the delimiter. Use `list_bucket2()` when the
+result type must be unambiguous.
+
+`list_bucket2()` always returns dictionaries with `Key` and `Type`. `Type` is
+`"object"` for objects, including when no delimiter is supplied; the existing
+metadata fields retain their values. Prefix results contain only
+`{"Key": "photos/2025/", "Type": "prefix"}`. No artificial object metadata is added.
+
+For general-purpose buckets, both iterators yield keys and prefixes together in
+lexicographic order by merging S3's two ordered collections within each page.
+S3 directory buckets do not guarantee lexicographic listing order.
+Common prefixes count toward `batch_size` (the S3 per-request result limit), just as
 objects do. Both listing methods use ListObjectsV2 continuation tokens, including
 when a page contains only common prefixes. To browse a returned prefix, list
 again using its exact value as `prefix` and the same `delimiter`. No key or

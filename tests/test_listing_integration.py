@@ -1,11 +1,12 @@
-"""Delimiter browsing against real S3, using isolated keys and both test regions."""
+"""Ordered delimiter browsing against real S3, with isolated keys in both regions."""
 import json
+from math import ceil
 from uuid import uuid4
 from unittest.mock import patch
 
 import pytest
 
-from s3lib import CommonPrefix, Connection
+from s3lib import Connection
 from s3lib.ui import load_creds, ls_main
 
 
@@ -23,10 +24,11 @@ def test_s3_delimiter_browsing(region, bucket, delimiter, monkeypatch, capsys):
     monkeypatch.setenv('AWS_DEFAULT_REGION', region)
     prefix = f's3lib-delimiter-{uuid4().hex}' + delimiter
     groups = [prefix + name + delimiter for name in ['2025', '2026']]
-    keys = [prefix, groups[0] + 'january.jpg', groups[0] + 'february.jpg',
-            groups[1] + 'january.jpg', prefix + 'index.json']
-    expected_prefixes = set(groups)
-    expected_objects = {prefix, prefix + 'index.json'}
+    nested_keys = [groups[0] + 'january.jpg', groups[0] + 'february.jpg', groups[1] + 'january.jpg']
+    object_keys = [prefix, prefix + '00-index.json', prefix + '2025a.json', prefix + 'index.json']
+    keys = nested_keys + object_keys
+    expected = sorted([{'Key': key, 'Type': 'prefix'} for key in groups]
+                      + [{'Key': key, 'Type': 'object'} for key in object_keys], key=lambda r: r['Key'])
     with Connection(access_id, secret_key) as conn:
         uploaded = []
         try:
@@ -34,33 +36,34 @@ def test_s3_delimiter_browsing(region, bucket, delimiter, monkeypatch, capsys):
                 uploaded.append(key)
                 conn.put_object(bucket, key, b'delimiter integration test')
 
-            assert set(conn.list_bucket(bucket, prefix=prefix, batch_size=1)) == set(keys)
-            with patch.object(conn, '_s3_list_request', wraps=conn._s3_list_request) as request:
-                entries = list(conn.list_bucket2(bucket, prefix=prefix, batch_size=1, delimiter=delimiter))
-            # Four results with MaxKeys=1 require multiple pages, including prefix-only pages.
-            assert request.call_count == 4
-            assert {entry.prefix for entry in entries if isinstance(entry, CommonPrefix)} == expected_prefixes
-            assert {entry['Key'] for entry in entries if isinstance(entry, dict)} == expected_objects
-            assert len(entries) == 4
-            assert all(entry['Size'] == '26' for entry in entries if isinstance(entry, dict))
-
-            entries = list(conn.list_bucket(bucket, prefix=prefix, batch_size=1, delimiter=delimiter))
-            assert {entry.prefix for entry in entries if isinstance(entry, CommonPrefix)} == expected_prefixes
-            assert {entry for entry in entries if isinstance(entry, str)} == expected_objects
-            assert len(entries) == 4
-            assert set(conn.list_bucket(bucket, prefix=groups[0], delimiter=delimiter)) == set(keys[1:3])
+            assert list(conn.list_bucket(bucket, prefix=prefix, batch_size=1)) == sorted(keys)
+            plain = list(conn.list_bucket2(bucket, prefix=prefix))
+            assert [entry['Key'] for entry in plain] == sorted(keys)
+            assert all(entry['Type'] == 'object' for entry in plain)
+            # Check both within-page merging and ordering across continuation boundaries.
+            for batch_size in [1, 3, 1000]:
+                with patch.object(conn, '_s3_list_request', wraps=conn._s3_list_request) as request:
+                    entries = list(conn.list_bucket2(bucket, prefix=prefix,
+                                                     batch_size=batch_size, delimiter=delimiter))
+                assert request.call_count == ceil(len(expected) / batch_size)
+                assert [{'Key': entry['Key'], 'Type': entry['Type']} for entry in entries] == expected
+                for entry in entries:
+                    if entry['Type'] == 'prefix':
+                        assert set(entry) == {'Key', 'Type'}
+                    else:
+                        assert entry['Size'] == '26'
+                assert list(conn.list_bucket(bucket, prefix=prefix, batch_size=batch_size,
+                                             delimiter=delimiter)) == [r['Key'] for r in expected]
+            assert list(conn.list_bucket(bucket, prefix=groups[0], delimiter=delimiter)) == sorted(nested_keys[:2])
             assert list(conn.list_bucket2(bucket, prefix=prefix + 'missing', delimiter=delimiter)) == []
 
-            argv = [bucket, '--prefix', prefix, '--delimiter', delimiter, '--batch', '1']
+            argv = [bucket, '--prefix', prefix, '--delimiter', delimiter, '--batch', '3']
             ls_main(argv)
             rows = capsys.readouterr().out.splitlines()
-            assert set(rows) == ({'PREFIX\t' + value for value in groups}
-                                 | {'OBJECT\t' + value for value in expected_objects})
+            assert rows == [('PREFIX' if r['Type'] == 'prefix' else 'OBJECT') + '\t' + r['Key'] for r in expected]
             ls_main(argv + ['--json'])
             records = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
-            assert {r['Prefix'] for r in records if r['Type'] == 'common_prefix'} == expected_prefixes
-            assert {r['Key'] for r in records if r['Type'] == 'object'} == expected_objects
-            assert len(records) == 4
+            assert [{'Key': r['Key'], 'Type': r['Type']} for r in records] == expected
         finally:
             for key in uploaded:
                 conn.delete_object(bucket, key)
