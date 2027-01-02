@@ -6,6 +6,7 @@ import zlib
 from binascii import b2a_base64
 from collections.abc import Generator, Iterable
 from hashlib import md5, sha1, sha256
+from heapq import merge
 from hmac import new as hmac_new
 from http.client import (
     NO_CONTENT,
@@ -89,6 +90,7 @@ __all__ = [
     "ConnectionLifecycleError",
 ]
 from .types import CONTENT, WIRE_CONTENT, ContentTyper, Readable, SeekTell, HasFileno
+
 
 # Configure module-level logger
 logger = getLogger(__name__)
@@ -484,13 +486,18 @@ class Connection:
         start: str | None = None,
         prefix: str | None = None,
         batch_size: int | None = None,
+        delimiter: str | None = None,
     ) -> Generator[dict[str, str | None], None, None]:
-        """List contents of individual bucket returning dict of all attributes."""
+        """Yield object dictionaries with Key and metadata, or prefix dictionaries.
+
+        Prefix results contain only Prefix and are returned only when a delimiter
+        is supplied. Objects and prefixes are merged in lexicographic order.
+        """
         continuation_token = None
         more = True
         while more:
             xml = self._s3_list_request(
-                bucket, continuation_token, start, prefix, batch_size
+                bucket, continuation_token, start, prefix, batch_size, delimiter
             )
             objects, next_token = _parse_list_response(xml)
             yield from objects
@@ -506,11 +513,12 @@ class Connection:
         start: str | None = None,
         prefix: str | None = None,
         batch_size: int | None = None,
+        delimiter: str | None = None,
     ) -> Generator[str, None, None]:
-        """List contents of individual bucket."""
-        for obj in self.list_bucket2(bucket, start, prefix, batch_size):
-            key = obj[LIST_BUCKET_KEY]
-            assert key is not None  # S3 always sends <Key> for every <Contents>
+        """Yield object keys and, with a delimiter, grouped prefix strings in key order."""
+        for obj in self.list_bucket2(bucket, start, prefix, batch_size, delimiter):
+            key = obj[LIST_BUCKET_KEY] if LIST_BUCKET_KEY in obj else obj["Prefix"]
+            assert key is not None  # Every result has an object key or a prefix.
             yield key
 
     def get_object(
@@ -1339,6 +1347,7 @@ class Connection:
         start_after: str | None = None,
         prefix: str | None = None,
         max_keys: int | None = None,
+        delimiter: str | None = None,
     ) -> bytes:
         """List bucket using ListObjectsV2 API."""
         args: dict[str, str | None] = {}
@@ -1352,6 +1361,8 @@ class Connection:
             # First request can use start-after to begin listing after a specific key
             args["start-after"] = start_after
 
+        if delimiter is not None:
+            args["delimiter"] = delimiter
         if prefix:
             args["prefix"] = prefix
         if max_keys:
@@ -2845,23 +2856,32 @@ LIST_BUCKET_CHECKSUM_ATTRIBUTES = [
 LIST_BUCKET_ALL_ATTRIBUTES = LIST_BUCKET_ATTRIBUTES + LIST_BUCKET_CHECKSUM_ATTRIBUTES
 
 
-def _parse_list_response(xml: bytes) -> tuple[list[dict[str, str | None]], str | None]:
-    """Parse ListObjectsV2 response."""
+def _parse_list_response(
+    xml: bytes,
+) -> tuple[list[dict[str, str | None]], str | None]:
+    """Parse objects from Contents and grouped prefixes from CommonPrefixes."""
     ns = {"ListBucketResult": "http://s3.amazonaws.com/doc/2006-03-01/"}
     ns_str = "{http://s3.amazonaws.com/doc/2006-03-01/}"
     next_token_path = "ListBucketResult:NextContinuationToken"
-    contents_path = "ListBucketResult:Contents"
     tree = parse(xml)
 
     # v2 API returns NextContinuationToken when there are more results
     next_token_elem = tree.find(next_token_path, ns)
     next_token = next_token_elem.text if next_token_elem is not None else None
 
-    contents = tree.findall(contents_path, ns)
-    items = [
-        {child.tag.replace(ns_str, ""): child.text for child in iter(obj)}
-        for obj in contents
-    ]
+    objects: list[dict[str, str | None]] = []
+    prefixes: list[dict[str, str | None]] = []
+    for entry in tree:
+        if entry.tag == f"{ns_str}Contents":
+            obj = {child.tag.replace(ns_str, ""): child.text for child in entry}
+            objects.append(obj)
+        elif entry.tag == f"{ns_str}CommonPrefixes":
+            prefix = entry.find(f"{ns_str}Prefix")
+            if prefix is not None:
+                prefixes.append({"Prefix": prefix.text or ""})
+    # S3 orders each collection separately. Merge them before yielding the page
+    # so an object's position relative to a common prefix does not depend on XML order.
+    items = list(merge(objects, prefixes, key=lambda item: (item["Key"] if "Key" in item else item["Prefix"]) or ""))
     return (items, next_token)
 
 

@@ -78,6 +78,7 @@ Options:
     --creds=<creds>     Name of file to find aws access id and secret key.
     --mark=<mark>       Starting point for enumeration.
     --prefix=<prefix>   Prefix to match on.
+    --delimiter=<delimiter>  Group keys using this delimiter (requires a bucket).
     --batch=<batch>     Batch size for s3 queries [default: 1000].
     --json              One JSON object per line with every field S3 returned.
     --http              Use HTTP instead of HTTPS (useful in VPCs).
@@ -86,6 +87,10 @@ Without --fields each line is the key. With --fields the chosen fields are
 tab-separated, in the order given; ETag is printed without its quotes, like
 every other command. Keys may contain tabs and newlines, which the
 tab-separated form cannot represent; use --json when that matters.
+
+With --delimiter, text rows begin with PREFIX or OBJECT. Prefix rows contain
+only the prefix; --fields applies to object rows. JSON object rows contain
+Key and metadata; prefix rows contain only Prefix.
 
 Available fields:
     Standard: {LIST_BUCKET_ATTRIBUTES_STR}
@@ -130,6 +135,10 @@ def _exit_on_broken_pipe() -> None:
 
 def ls_main(argv=None) -> None:
     args = docopt(LS_USAGE, argv)
+    delimiter = args.get("--delimiter")
+    if delimiter is not None and not args.get("<bucket>"):
+        print("--delimiter requires a bucket.", file=sys.stderr)
+        sys.exit(EXIT_USAGE)
     (access_id, secret_key) = load_creds(args.get("--creds"))
     use_ssl = not args.get("--http")
     fields: list[str] = args.get("<field>") or [LIST_BUCKET_KEY]
@@ -160,15 +169,21 @@ def ls_main(argv=None) -> None:
                     start=args.get("--mark"),
                     prefix=args.get("--prefix"),
                     batch_size=int(args["--batch"]),
+                    delimiter=delimiter,
                 )
                 for obj in objs:
                     record = _ls_record(obj)
+                    is_prefix = "Prefix" in record
                     if args.get("--json"):
                         print(dumps(record), file=outfile)
+                    elif is_prefix:
+                        print(f"PREFIX\t{record['Prefix']}", file=outfile)
                     else:
                         # Empty string for a field S3 did not send (e.g. no checksum);
                         # a Size of 0 is still "0".
                         cells = ["" if record.get(f) is None else str(record[f]) for f in fields]
+                        if delimiter is not None:
+                            cells.insert(0, "OBJECT")
                         print("\t".join(cells), file=outfile)
             else:
                 for name in s3.list_buckets():

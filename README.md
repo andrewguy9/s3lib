@@ -58,6 +58,25 @@ s3ls mybucket
 s3ls mybucket --prefix logs/2024/
 ```
 
+Browse grouped prefixes without enumerating every object beneath them:
+
+```bash
+s3ls mybucket --prefix photos/ --delimiter /
+# PREFIX  photos/2025/
+# PREFIX  photos/2026/
+# OBJECT  photos/index.json
+```
+
+With `--delimiter`, text rows start with `PREFIX` or `OBJECT`, followed by a tab.
+`--fields` selects columns for object rows; prefix rows contain only the prefix.
+JSON object rows contain `Key` and object metadata; prefix rows contain only
+`Prefix`, matching S3's field names. Without a delimiter, CLI output is unchanged.
+The delimiter is passed directly to S3, including non-slash strings such as `::`.
+S3 returns grouped keys as `CommonPrefixes` entries, separate from the actual
+objects in `Contents`. s3lib merges the two collections into lexicographic key
+order for general-purpose buckets.
+S3 directory buckets support only `/` as a delimiter.
+
 Choose fields. They come tab-separated in the order given, with the ETag unquoted like every other command prints it:
 
 ```bash
@@ -70,7 +89,7 @@ One JSON object per line with every field S3 returned. Keys may contain tabs and
 s3ls --json mybucket
 ```
 
-Available fields: Key, LastModified, ETag, Size, StorageClass, ChecksumAlgorithm, ChecksumType. A misspelled field is an error, not an empty column.
+Available object fields: Key, LastModified, ETag, Size, StorageClass, ChecksumAlgorithm, ChecksumType. A misspelled field is an error, not an empty column.
 
 Options:
 
@@ -80,6 +99,7 @@ Options:
 - `--creds FILE` - Path to credentials file
 - `--mark MARKER` - Start listing from this key
 - `--prefix PREFIX` - Filter by prefix
+- `--delimiter DELIMITER` - Group keys by delimiter (requires a bucket)
 - `--batch SIZE` - Batch size for API calls (default: 1000)
 - `--json` - One JSON object per line
 - `--http` - Use HTTP instead of HTTPS
@@ -644,6 +664,17 @@ with Connection(access_id, secret) as s3:
     for obj in s3.list_bucket2("mybucket"):
         print(obj['Key'], obj['Size'], obj['LastModified'])
 
+    # list_bucket always yields strings: keys and, with a delimiter, prefixes.
+    for key_or_prefix in s3.list_bucket("mybucket", prefix="photos/", delimiter="/"):
+        print(key_or_prefix)
+
+    # list_bucket2 uses S3's Key for objects and Prefix for grouped prefixes.
+    for entry in s3.list_bucket2("mybucket", prefix="photos/", delimiter="/"):
+        if "Prefix" in entry:
+            print("PREFIX", entry["Prefix"])
+        else:
+            print("OBJECT", entry["Key"], entry["Size"])
+
     # Object metadata
     headers = s3.head_object("mybucket", "file.txt")
 
@@ -692,6 +723,26 @@ with Connection(access_id, secret) as s3:
     for o in s3.delete_objects2("mybucket", [("a.txt", etag_a), ("b.txt", etag_b)]):
         print(o.key, o.deleted, o.code)
 ```
+
+`list_bucket()` always returns strings. With a delimiter, they include grouped
+prefixes as well as actual object keys. It leaves distinguishing them to the caller;
+an object key can also end with the delimiter. Use `list_bucket2()` when the
+result type must be unambiguous.
+
+`list_bucket2()` always returns dictionaries using S3's field names. Object
+results contain `Key` and the existing metadata fields, unchanged. Prefix results
+contain only `{"Prefix": "photos/2025/"}`. The presence of `Key` or `Prefix`
+distinguishes the result kinds; no separate type field or artificial metadata is
+added. Without a delimiter, all results retain the existing object dictionary shape.
+
+For general-purpose buckets, both iterators yield keys and prefixes together in
+lexicographic order by merging S3's two ordered collections within each page.
+S3 directory buckets do not guarantee lexicographic listing order.
+Common prefixes count toward `batch_size` (the S3 per-request result limit), just as
+objects do. Both listing methods use ListObjectsV2 continuation tokens, including
+when a page contains only common prefixes. To browse a returned prefix, list
+again using its exact value as `prefix` and the same `delimiter`. No key or
+delimiter normalization is performed, and common prefixes are not objects.
 
 ### Errors
 
